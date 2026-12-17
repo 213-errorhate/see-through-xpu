@@ -1,5 +1,6 @@
 """Bridge the local PSD pipeline to OCS's CPU rigging and Spine 3.8 exporter."""
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +11,34 @@ ROOT = Path(__file__).resolve().parent
 OCS = Path(os.environ.get("OCS_ROOT", ROOT / ".tools/ocs"))
 
 
-def bind(psd, output, on_progress, on_log, span):
+def layout(psd, output):
+    import run_xpu
+    folder = Path(output) / "bones"
+    folder.mkdir(exist_ok=True)
+    result = subprocess.run([str(run_xpu.python), "-B", "-X", "utf8", __file__, str(psd),
+                             str(folder), "--layout"], capture_output=True, encoding="utf8", errors="replace")
+    if result.returncode:
+        raise ValueError((result.stderr.strip().splitlines() or ["无法生成骨骼"])[-1])
+    return json.loads((folder / "initial.json").read_text(encoding="utf8"))
+
+
+def adjusted(initial, positions):
+    canvas = initial["canvas"]
+    if not isinstance(positions, dict) or set(positions) != {b["name"] for b in initial["bones"]}:
+        raise ValueError("关节列表不完整，请刷新重试")
+    bones = []
+    for b in initial["bones"]:
+        pair = positions[b["name"]]
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("关节坐标格式不正确")
+        for value, limit in zip(pair, (canvas["width"], canvas["height"])):
+            if type(value) not in (int, float) or not 0 <= value <= limit or not math.isfinite(value):
+                raise ValueError("关节坐标必须在画布内")
+        bones.append(dict(b, x=pair[0], y=pair[1], source="user" if pair != [b["x"], b["y"]] else b["source"]))
+    return dict(canvas=canvas, bones=bones)
+
+
+def bind(psd, output, on_progress, on_log, span, placement=None):
     import pipeline
     import run_xpu
 
@@ -18,6 +46,8 @@ def bind(psd, output, on_progress, on_log, span):
     if not (OCS / "ocs/spine_export.py").is_file():
         raise RuntimeError(f"找不到 OCS，请检查 OCS_ROOT 路径 {OCS}")
     with tempfile.TemporaryDirectory(dir=output) as work:
+        if placement is not None:
+            (Path(work) / "placement.json").write_text(json.dumps(placement), encoding="utf8")
         cmd = [str(run_xpu.python), "-B", "-X", "utf8", "-u", __file__, str(psd), work]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               encoding="utf8", errors="replace") as proc:
@@ -42,7 +72,7 @@ def bind(psd, output, on_progress, on_log, span):
                 files=[str(p) for p in folder.rglob("*") if p.is_file()])
 
 
-def export(psd, work):
+def export(psd, work, layout_only=False):
     sys.path.insert(0, str(OCS))
     from ocs import atlas, limbs, player, psd_io, rig, skeleton, spine_export
     from ocs.config import OcsSettings
@@ -62,7 +92,25 @@ def export(psd, work):
     data.parts = parts
     settings = OcsSettings()
     print("STEP 20 推算骨骼和关节位置")
-    bones = skeleton.guess_rig(data, parts)
+    saved = work / "placement.json"
+    if saved.is_file():
+        bones = skeleton.Rig.from_dict(json.loads(saved.read_text(encoding="utf8")))
+        if bones.canvas != data.canvas:
+            raise ValueError("骨骼与 PSD 画布尺寸不符")
+    else:
+        bones = skeleton.guess_rig(data, parts)
+    if layout_only:
+        preview = Image.new("RGBA", data.canvas)
+        for part in sorted(parts, key=lambda item: item.meta["psd_index"]):
+            preview.alpha_composite(Image.fromarray(part.rgba), dest=part.offset)
+        preview.thumbnail((2048, 2048))
+        preview.save(work / "character.png")
+        initial = bones.to_dict()
+        for entry in initial["bones"]:
+            for key, limit in zip(("x", "y"), data.canvas):
+                entry[key] = min(limit, max(0, entry[key]))
+        (work / "initial.json").write_text(json.dumps(initial), encoding="utf8")
+        return
     pieces, _ = limbs.partition(data, parts, bones, settings.rig)
     print("STEP 40 生成网格和骨骼权重")
     built = rig.build_rig(data, pieces, bones, settings.rig)
@@ -94,4 +142,4 @@ def export(psd, work):
 
 
 if __name__ == "__main__":
-    export(Path(sys.argv[1]), Path(sys.argv[2]))
+    export(Path(sys.argv[1]), Path(sys.argv[2]), "--layout" in sys.argv[3:])

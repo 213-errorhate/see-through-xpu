@@ -56,7 +56,14 @@
      except Exception:
          return None
  
-@@ -102,7 +123,43 @@
+@@ -96,13 +117,60 @@
+     is_psd = image_path.lower().endswith((".psd", ".psb"))
+     _update(job_id, status="running",
+             stage="rigging" if is_psd else "layer-split",
+-            progress=0.01, message="开始")
++            progress=_jobs[job_id].get("progress_start", .01), message="开始")
+     try:
+         def on_progress(p):
              _update(job_id, stage=p["stage"], progress=p["progress"], message=p.get("message", ""))
  
          common = dict(on_progress=on_progress, on_log=lambda m: _append_log(job_id, m))
@@ -65,6 +72,8 @@
 +            started = time.monotonic()
 +            psd = Path(image_path)
 +            review = params.get("review", False)
++            if is_psd and not _jobs[job_id].get("source_psd") and not _jobs[job_id].get("placement"):
++                _append_log(job_id, "已识别分层文件，跳过 AI 拆层，" + ("准备预览" if review else ("准备布置骨骼" if params.get("format") == "spine" else "直接绑定模型")))
 +            if not is_psd:
 +                def progress(value, message):
 +                    _update(job_id, progress=value, message=message)
@@ -82,7 +91,16 @@
 +            _update(job_id, psd=str(psd))
 +            resumed = _jobs[job_id].get("source_psd")
 +            if params.get("format") == "spine":
-+                result = spine_bind.bind(psd, out_dir, span=(0 if is_psd and not resumed else .90, 1), **common)
++                placement = _jobs[job_id].get("placement")
++                if placement is None:
++                    _update(job_id, stage="layout", message="正在推算关节位置")
++                    layout = spine_bind.layout(psd, out_dir)
++                    _update(job_id, status="bones", stage="bones", message="拖动关节，确认后生成 Spine 模型",
++                            layout=layout, before_review=_jobs[job_id].get("before_review", 0) + time.monotonic()-started,
++                            progress=.92 if resumed or not is_psd else .2)
++                    return
++                result = spine_bind.bind(psd, out_dir, span=(_jobs[job_id]["progress_start"], 1),
++                                         placement=placement, **common)
 +            else:
 +                try:
 +                    result = pipeline.run_from_psd(str(psd), out_dir, span=(0 if is_psd and not resumed else .90, 1), **common)
@@ -101,7 +119,7 @@
              # 已是分层 PSD：跳过在线拆层，纯本地绑定，不消耗任何额度
              _append_log(job_id, "检测到分层 PSD，跳过在线拆层，直接绑定")
              result = pipeline.run_from_psd(image_path, out_dir, **common)
-@@ -117,8 +174,12 @@
+@@ -117,8 +185,12 @@
          _update(job_id, status="done", stage="done", progress=1.0,
                  message=f"完成，用时 {result['seconds']}s",
                  result={k: v for k, v in result.items() if k in
@@ -115,7 +133,7 @@
          _update(job_id, status="error", error=f"{type(e).__name__}: {e}")
          _append_log(job_id, f"❌ {type(e).__name__}: {e}")
          _append_log(job_id, traceback.format_exc()[-1500:])
-@@ -162,6 +223,14 @@
+@@ -162,6 +234,14 @@
                  ok, detail = True, "psd2live 就绪"
              except Exception as e:
                  ok, detail = False, str(e)
@@ -130,7 +148,7 @@
              sc = pipeline.seethrough_client
              cur = sc._backend(sc.DEFAULT_BACKEND)
              return self._json(200 if ok else 503, {
-@@ -190,6 +259,8 @@
+@@ -190,6 +270,8 @@
              return self._json(404, {"error": f"vendor 资源不存在: {fname}"})
  
          if path == "/api/backends":
@@ -139,7 +157,7 @@
              return self._json(200, {"backends": pipeline.seethrough_client.check_all_backends()})
  
          if path == "/api/jobs":
-@@ -206,9 +277,25 @@
+@@ -206,9 +288,30 @@
                  job = _jobs.get(job_id)
              if not job:
                  return self._json(404, {"error": "任务不存在"})
@@ -150,6 +168,11 @@
 +                    if image.is_file():
 +                        return self._send(200, image.read_bytes(), "image/png")
 +                return self._json(404, {"error":"预览不存在"})
++            if action == "character" and job.get("layout"):
++                image = Path(JOBS_DIR) / job_id / "bones" / "character.png"
++                if image.is_file():
++                    return self._send(200, image.read_bytes(), "image/png")
++                return self._json(404, {"error":"找不到角色预览"})
 +            if action == "spine-preview" and (job.get("result") or {}).get("skeleton"):
 +                preview = Path(JOBS_DIR) / job_id / "spine-preview.html"
 +                if preview.is_file():
@@ -165,7 +188,7 @@
              if action == "download":
                  return self._download(job)
              if action == "":
-@@ -223,11 +310,11 @@
+@@ -223,11 +326,11 @@
          zip_path = job["result"].get("zip") or ""
          if not os.path.isfile(zip_path):
              return self._json(404, {"error": "模型包不存在"})
@@ -179,7 +202,7 @@
  
  
      def _serve_model(self, job: dict, rel: str):
-@@ -244,7 +331,7 @@
+@@ -244,7 +347,7 @@
                  for dp, _, fs in os.walk(base) for f in fs
              )
              return self._json(200, {"dir": os.path.basename(base), "files": files})
@@ -188,10 +211,32 @@
          # 防目录穿越
          if not target.startswith(base + os.sep) or not os.path.isfile(target):
              return self._json(404, {"error": "文件不存在"})
-@@ -252,9 +339,87 @@
+@@ -252,36 +355,173 @@
          with open(target, "rb") as f:
              return self._send(200, f.read(), ctype)
  
++    def _bones(self, job_id):
++        try:
++            length = int(self.headers.get("Content-Length") or 0)
++            if not 0 < length <= 32768:
++                raise ValueError
++            positions = json.loads(self.rfile.read(length))
++        except (ValueError, RecursionError):
++            return self._json(400, {"error":"无效的关节数据"})
++        with _lock:
++            job = _jobs.get(job_id)
++            if not job or job["status"] != "bones":
++                return self._json(409, {"error":"此任务不在骨骼布置阶段，请刷新页面"})
++            try:
++                placement = spine_bind.adjusted(job["layout"], positions)
++            except ValueError as exc:
++                return self._json(400, {"error":str(exc)})
++            job.update(placement=placement, status="queued", stage="queued",
++                       message="等待绑定", progress_start=job["progress"])
++        worker.submit(_run_job, job_id, job["psd"], str(Path(JOBS_DIR) / job_id),
++                      dict(job["params"], review=False))
++        return self._json(202, {"ok":True})
++
 +    def _order(self, job_id):
 +        length = int(self.headers.get("Content-Length") or 0)
 +        if not 0 < length <= 128 * 1024:
@@ -271,16 +316,33 @@
          path, qs = u.path, parse_qs(u.query)
 +        if XPU_ROOT and path.startswith("/api/jobs/") and path.endswith("/regenerate"):
 +            return self._regenerate(path.split("/")[3], qs.get("format", ["live2d"])[0])
++        if XPU_ROOT and path.startswith("/api/jobs/") and path.endswith("/bones"):
++            return self._bones(path.split("/")[3])
 +        if XPU_ROOT and path.startswith("/api/jobs/") and path.endswith("/order"):
 +            return self._order(path.split("/")[3])
          if path != "/api/jobs":
              return self._json(404, {"error": "not found"})
  
-@@ -270,11 +435,28 @@
+         length = int(self.headers.get("Content-Length") or 0)
+         if length <= 0:
+             return self._json(400, {"error": "缺少上传内容"})
+-        if length > MAX_UPLOAD:
+-            return self._json(413, {"error": f"文件过大（上限 {MAX_UPLOAD // 1024 // 1024}MB）"})
+-
+         raw_name = (qs.get("name") or ["upload.png"])[0]
+         safe = "".join(c for c in os.path.basename(raw_name) if c.isalnum() or c in "._- ()")
+         if not safe.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".psd", ".psb", ".zip")):
              return self._json(400, {"error": "只支持 png / jpg / webp / bmp / psd / zip"})
  
-         data = self.rfile.read(length)
+-        data = self.rfile.read(length)
 -        job_id = _new_job(os.path.splitext(safe)[0], {
++        layered = safe.lower().endswith((".psd", ".psb", ".zip"))
++        limit = 512 * 1024 * 1024 if XPU_ROOT and safe.lower().endswith((".psd", ".psb")) else MAX_UPLOAD
++        if length > limit:
++            return self._json(413, {"error": f"文件过大（上限 {limit // 1024 // 1024} MB）"})
++        if layered:
++            for field in ("resolution", "steps", "seed", "tblr_split"):
++                qs.pop(field, None)
 +        if XPU_ROOT:
 +            try:
 +                resolution = int(qs.get("resolution", ["768"])[0])
@@ -307,8 +369,20 @@
          job_dir = os.path.join(JOBS_DIR, job_id)
          os.makedirs(job_dir, exist_ok=True)
          image_path = os.path.join(job_dir, safe)
-@@ -282,6 +464,11 @@
-             f.write(data)
+-        with open(image_path, "wb") as f:
+-            f.write(data)
++        try:
++            with open(image_path, "wb") as f:
++                remaining = length
++                while remaining:
++                    chunk = self.rfile.read(min(remaining, 1024 * 1024))
++                    if not chunk:
++                        raise EOFError("文件上传中断")
++                    f.write(chunk)
++                    remaining -= len(chunk)
++        except (OSError, EOFError) as exc:
++            _update(job_id, status="error", error=str(exc))
++            return self._json(400, {"error": str(exc)})
          _append_log(job_id, f"已接收 {safe}（{length / 1024:.0f} KB）")
  
 +        if XPU_ROOT:
@@ -319,7 +393,15 @@
          t = threading.Thread(target=_run_job, args=(job_id, image_path, job_dir, _jobs[job_id]["params"]),
                               daemon=True, name=f"job-{job_id}")
          t.start()
-@@ -310,9 +497,10 @@
+@@ -305,14 +545,18 @@
+   .pipe{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:13px;margin-bottom:24px;flex-wrap:wrap}
+   .pipe b{color:var(--fg);font-weight:600}
+   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px;margin-bottom:18px}
++  #inputModes{margin-bottom:16px}
++  #inputModes button{padding:10px 16px;font-size:14px}
++  #inputModes button[aria-pressed=false]{background:#232a35;color:var(--dim)}
+   #drop{border:2px dashed var(--line);border-radius:12px;padding:40px 20px;text-align:center;
+         cursor:pointer;transition:.15s}
    #drop:hover,#drop.over{border-color:var(--accent);background:#1b2231}
    #drop .big{font-size:17px;margin-bottom:6px}
    #drop .small{color:var(--dim);font-size:13px}
@@ -331,7 +413,7 @@
    input[type=number]{background:#0e1116;border:1px solid var(--line);color:var(--fg);
          border-radius:8px;padding:7px 10px;width:96px;font:inherit;font-size:14px}
    button{background:var(--accent);color:#fff;border:0;border-radius:9px;padding:11px 22px;
-@@ -331,6 +519,7 @@
+@@ -331,6 +575,7 @@
          padding:11px 22px;border-radius:9px;font-weight:700;margin-right:10px}
    .files{font-size:13px;color:var(--dim);margin-top:12px}
    .files code{color:#9fb0c7;font-size:12px}
@@ -339,7 +421,7 @@
    .hidden{display:none}
  </style>
  </head>
-@@ -338,6 +527,7 @@
+@@ -338,6 +583,7 @@
  <div class="wrap">
    <h1>Live2D 一站式流水线</h1>
    <div class="sub">单张插画 → 自动拆层 → 自动绑定 → 可用的 Live2D 模型（.moc3 / .cmo3）</div>
@@ -347,8 +429,14 @@
    <div class="pipe">
      <b>see-through</b><span>图层拆分</span> <span>→</span>
      <b>分层 PSD</b> <span>→</span>
-@@ -351,26 +541,38 @@
+@@ -349,28 +595,44 @@
+        style="border-color:#5a4a1f;background:#1d1a10;padding:14px 18px;font-size:14px"></div>
+ 
    <div class="card">
++    <div id="inputModes" role="group" aria-label="输入方式" hidden>
++      <button id="illustrationMode" aria-pressed="true">插画拆层</button>
++      <button id="psdMode" aria-pressed="false">PSD 直接绑定</button>
++    </div>
      <div id="drop">
        <div class="big">拖入插画，或点击选择</div>
 -      <div class="small">PNG / JPG / WEBP / BMP → 自动拆层+绑定<br>已有分层 <b>PSD</b>（或含 PSD 的 <b>zip</b>）→ 跳过拆层直接绑定，不消耗额度</div>
@@ -387,7 +475,7 @@
        <a class="dl" id="dl" href="#">下载模型包 (.zip)</a>
        <a class="dl" id="pv" href="#" target="_blank"
           style="background:#5b8cff;color:#fff">预览模型</a>
-@@ -380,13 +582,36 @@
+@@ -380,13 +642,36 @@
  </div>
  
  <script>
@@ -401,16 +489,16 @@
    const w=$('#tokenwarn');
 +  if(['xpu','cuda'].includes(h.backend)){
 +    $('#local').textContent=(h.backend==='cuda'?'NVIDIA CUDA':'Intel XPU')+' · 本地处理'; $('#local').hidden=false;
-+    $('#stepRow').hidden=false;
++    $('#inputModes').hidden=false;
 +    $('#reviewOption').hidden=false;
 +    $('#formatRow').hidden=false;
 +    document.title=$('h1').textContent='Live2D / Spine 自动绑定';
 +    $('.sub').textContent='从单张插画或分层 PSD 生成 Live2D 或 Spine 3.8 模型';
 +    $('.pipe').style.display='none';
-+    $('#format').onchange=()=>{$('#editorFormat').value=$('#format').value};
-+    $('#editorFormat').onchange=()=>{$('#format').value=$('#editorFormat').value};
++    $('#format').onchange=()=>{$('#editorFormat').value=$('#format').value;updateAction()};
++    $('#editorFormat').onchange=()=>{$('#format').value=$('#editorFormat').value;updateAction()};
 +    $('#format').disabled=busy;
-+    $('#drop .small').textContent='上传插画自动拆层，或直接选择已有 PSD / ZIP 调整图层';
++    setMode(layeredMode);
 +    const res=$('#res');
 +    if(!jobId)res.value=768;
 +    res.oninput=()=>{
@@ -419,13 +507,63 @@
 +      hint.textContent=(Number(res.value)>1024?'较高分辨率可能耗尽显存，建议先选 768 或 1024 px。':'')+
 +        '深度估计最高使用 768 px。显存不足时会自动改用 768 px 拆层并重试一次。';
 +    };
-+    if(!h.ok){w.textContent=h.detail;w.classList.remove('hidden')}
++    if(!h.ok){w.textContent=h.detail;w.classList.toggle('hidden',layeredMode)}
 +    return;
 +  }
    w.innerHTML = (h.has_token
        ? '✅ 在线额度已配置（'+h.backend_label+'）'
        : '⚠️ <b>未配置在线额度 token</b>：匿名额度每天仅 1~2 次，极易用尽。<br>'
-@@ -416,53 +641,126 @@
+@@ -409,60 +694,182 @@
+ }).catch(()=>{});
+ const drop=$('#drop'), input=Object.assign(document.createElement('input'),{type:'file',accept:'image/*,.psd,.psb,.zip'});
+ 
+-drop.onclick=()=>input.click();
++let layeredMode=false;
++const reviewPrefs=[true,false];
++function setMode(layered){
++  if(layeredMode!==layered){
++    reviewPrefs[Number(layeredMode)]=$('#review').checked;
++    $('#review').checked=reviewPrefs[Number(layered)];
++  }
++  layeredMode=layered;
++  input.accept=layered?'.psd,.psb,.zip':'image/*,.psd,.psb,.zip';
++  $('#psdMode').setAttribute('aria-pressed',String(layered));
++  $('#illustrationMode').setAttribute('aria-pressed',String(!layered));
++  for(const field of ['#steps','#res','#seed','#tblr']){
++    $(field).disabled=layered;
++    $(field).parentElement.hidden=layered||(field==='#steps'&&$('#inputModes').hidden);
++  }
++  $('#res').oninput?.();
++  if(!$('#inputModes').hidden){
++    const warn=$('#tokenwarn');
++    warn.classList.toggle('hidden',layered||!warn.textContent.trim());
++  }
++  if(!file){
++    $('#drop .big').textContent=layered?'拖入分层 PSD，或点击选择':'拖入插画，或点击选择';
++    $('#drop .small').textContent=layered?'PSD / PSB 最大 512 MB，ZIP 最大 64 MB · 跳过 AI 拆层':'支持 PNG、JPG、WEBP、BMP，也可直接拖入分层 PSD';
++  }
++  updateAction();
++}
++function updateAction(){
++  const review=$('#review').checked&&!$('#reviewOption').hidden;
++  const spine=$('#format').value==='spine';
++  if($('#confirmLayers'))$('#confirmLayers').textContent=spine?'确认排序并布置骨骼':'确认排序并绑定';
++  if(spine&&!review){$('#go').textContent=layeredMode?'布置骨骼':'拆层并布置骨骼';return}
++  $('#go').textContent=layeredMode?(review?'预览并调整图层':'直接绑定模型'):(review?'拆层并预览':'开始生成');
++}
++$('#review').onchange=updateAction;
++function switchMode(layered){
++  if(busy||layeredMode===layered)return;
++  file=null; input.value=''; $('#go').disabled=true;
++  $('#preview').style.display='none';
++  setMode(layered);
++}
++$('#psdMode').onclick=()=>switchMode(true);
++$('#illustrationMode').onclick=()=>switchMode(false);
++drop.onclick=()=>{if(!busy){input.value='';input.click()}};
+ input.onchange=()=>input.files[0]&&pick(input.files[0]);
+ ['dragenter','dragover'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add('over')}));
+ ['dragleave','drop'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove('over')}));
  drop.addEventListener('drop',ev=>{const f=ev.dataTransfer.files[0];f&&pick(f)});
  
  function pick(f){
@@ -435,18 +573,16 @@
    if(!f.type.startsWith('image/') && !['psd','psb','zip'].includes(ext)){alert('请选择图片、分层 PSD 或 zip');return}
 +  $('#versionTools').hidden=true;
    file=f; $('#go').disabled=false;
-   const r=new FileReader(); r.onload=e=>{$('#preview').src=e.target.result;$('#preview').style.display='block'};
+-  const r=new FileReader(); r.onload=e=>{$('#preview').src=e.target.result;$('#preview').style.display='block'};
 -  r.readAsDataURL(f);
++  const r=new FileReader(); r.onload=e=>{if(file!==f)return;$('#preview').src=e.target.result;$('#preview').style.display='block'};
 +  $('#preview').style.display='none';
 +  const layered=['psd','psb','zip'].includes(ext);
-+  for(const field of ['#steps','#res','#seed','#tblr'])$(field).disabled=layered;
-+  $('#res').oninput?.();
-+  const buttonText=()=>$('#go').textContent=$('#review').checked&&!$('#reviewOption').hidden?(layered?'调整图层':'拆层并预览'):(layered?'开始绑定':'开始生成');
-+  $('#review').onchange=buttonText;
-+  buttonText();
++  setMode(layered);
 +  if(!layered)r.readAsDataURL(f);
    $('#drop .big').textContent=f.name;
-   $('#drop .small').textContent=(f.size/1024).toFixed(0)+' KB';
+-  $('#drop .small').textContent=(f.size/1024).toFixed(0)+' KB';
++  $('#drop .small').textContent=(f.size/1024/1024).toFixed(2)+' MB'+(layered?' · 跳过 AI 拆层':'');
  }
  
  $('#go').onclick=async()=>{
@@ -458,7 +594,8 @@
    $('#go').disabled=true; $('#progcard').classList.remove('hidden');
    $('#result').classList.add('hidden'); $('#logs').textContent=''; 
 -  const q=new URLSearchParams({name:file.name,resolution:$('#res').value,seed:$('#seed').value,tblr_split:$('#tblr').value});
-+  const q=new URLSearchParams({name:file.name,format:$('#format').value,review:$('#review').checked,steps:$('#steps').value,resolution:$('#res').value,seed:$('#seed').value,tblr_split:$('#tblr').value});
++  const q=new URLSearchParams({name:file.name,format:$('#format').value,review:$('#review').checked});
++  if(!layeredMode)for(const [name,id] of Object.entries({steps:'steps',resolution:'res',seed:'seed',tblr_split:'tblr'}))q.set(name,$('#'+id).value);
    try{
      const r=await fetch('/api/jobs?'+q,{method:'POST',body:file});
      const j=await r.json();
@@ -520,7 +657,7 @@
        const r=await fetch('/api/jobs/'+jobId); const j=await r.json();
 -      $('#stage').textContent={queued:'排队中','layer-split':'① 图层拆分（在线）',rigging:'② 自动绑定（本地）',done:'完成'}[j.stage]||j.stage;
 +      if(!r.ok){busy=false;$('#format').disabled=false;showErr(j.error);$('#go').disabled=false;return;}
-+      $('#stage').textContent={queued:'排队中','layer-split':'图层拆分',rigging:'自动绑定',done:'完成'}[j.stage]||j.stage;
++      $('#stage').textContent={queued:'排队中','layer-split':'图层拆分',rigging:'自动绑定',layout:'推算关节',done:'完成'}[j.stage]||j.stage;
        $('#stage').className = j.status==='done'?'done':(j.status==='error'?'err':'');
        $('#pct').textContent=Math.round(j.progress*100)+'%';
        $('#bar').style.width=(j.progress*100)+'%';
@@ -532,9 +669,19 @@
        $('#logs').scrollTop=$('#logs').scrollHeight;
 +      if(j.params?.format){
 +        $('#format').value=j.params.format;
-+        $('#format').disabled=['running','queued'].includes(j.status);
++        $('#format').disabled=['running','queued','bones'].includes(j.status); updateAction();
++      }
++      if(!file && j.params && !$('#inputModes').hidden){
++        setMode(!j.original_image);
++        $('#review').checked=j.params.review;
++        updateAction();
 +      }
 +      showVersions(j);
++      if(j.status==='bones'){
++        $('#stage').textContent='布置骨骼';
++        try{openBones(j)}catch(e){showErr('无法加载骨骼，请刷新重试。'+e.message)}
++        return;
++      }
 +      if(j.status==='review'){
 +        $('#stage').textContent='调整图层';
 +        try{await openEditor(j)}catch(e){showErr('预览加载失败，请刷新页面。'+e.message)}
@@ -564,7 +711,7 @@
        poll();
      }catch(e){ poll(); }
    }, 1200);
-@@ -473,6 +771,10 @@
+@@ -473,6 +880,10 @@
  """
  
  
@@ -575,7 +722,7 @@
  def main() -> int:
      ap = argparse.ArgumentParser(description="Live2D 一站式服务")
      ap.add_argument("--port", type=int, default=8770)
-@@ -486,12 +788,15 @@
+@@ -486,12 +897,15 @@
          print(f"✅ psd2live 就绪: {exe} {' '.join(prefix)}")
      except Exception as e:
          print(f"⚠️  {e}")
