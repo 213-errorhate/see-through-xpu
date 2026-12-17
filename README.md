@@ -1,16 +1,25 @@
-# See-through XPU 1.1.0 · Windows 网页工作流
+# See-through 1.2.0 · Windows 本地拆层与绑定
 
-在 Intel Arc 上从一张插画生成分层 PSD，调整图层后可选 Live2D 或 Spine 3.8 自动绑定。也可以直接导入已有 PSD。实测环境为 Windows x64、Arc A750 8 GB、16 GB 内存和 Python 3.12。
+从插画生成分层 PSD，预览和调整图层，再选择 Live2D 或 Spine 3.8 自动绑定。也可以导入已有 PSD。Intel XPU 与 NVIDIA CUDA 共用网页和模型，Python 环境相互独立。
+
+## 选择显卡版本
+
+| 显卡 | 下载 | 安装 | 下载模型 | 启动 |
+| --- | --- | --- | --- | --- |
+| NVIDIA CUDA · 实验版 | [SeeThrough.Cuda.Windows](https://github.com/213-errorhate/see-through-xpu/pkgs/nuget/SeeThrough.Cuda.Windows) | `1-install-cuda.bat` | `2-download-models-cuda.bat` | [8771](http://127.0.0.1:8771/) · `3-run-cuda.bat` |
+| Intel Arc XPU | [SeeThrough.Xpu.Windows](https://github.com/213-errorhate/see-through-xpu/pkgs/nuget/SeeThrough.Xpu.Windows) | `1-install.bat` | `2-download-models.bat` | [8770](http://127.0.0.1:8770/) · `3-run.bat` |
+
+- **NVIDIA** 使用 [PyTorch 2.8.0 cu128](https://pytorch.org/get-started/previous-versions/#v280) 和上游 BF16 推理路径，需要支持 CUDA 12.8 的驱动和原生 BF16 显卡。安装时检查设备并执行一次 CUDA 运算。本机没有 NVIDIA 显卡，尚未完成真实 CUDA 拆层测试。启用了分组卸载，仍可能在模型加载时耗尽显存。此版本未集成 NF4。
+- **Intel** 原流程实测环境为 Windows x64、Arc A750 8 GB、16 GB 内存和 Python 3.12。请沿用无 cuda 后缀的脚本。
 
 ## 安装与启动
 
-在 [主分支](https://github.com/213-errorhate/see-through-xpu) 选择 **Code → Download ZIP** 并完整解压，或从 [GitHub Packages](https://github.com/213-errorhate/see-through-xpu/packages) 下载 SeeThrough.Xpu.Windows 1.1.0，用 7-Zip 解压包内的 `tools/See-through-XPU.zip`。后者已包含打好补丁的 See-through 源码。建议使用较短的新目录，避免在旧版目录上覆盖安装。
-
-1. 安装 [Git for Windows](https://git-scm.com/download/win)、带 py 启动器的 [Python 3.12 x64](https://www.python.org/downloads/windows/) 及支持 XPU 的 Intel 显卡驱动。
-2. 双击 `1-install.bat`。脚本联网获取固定版本的上游源码，应用补丁，创建独立环境并安装 XPU 依赖。最后检查显卡并下载 Live2D 预览资源。请先确认接受相关组件的使用条款。
-3. 双击 `2-download-models.bat` 下载约 13.5 GB 权重。已有模型可直接将完整的 [LayerDiff](https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d) 和 [Marigold](https://huggingface.co/24yearsold/seethroughv0.0.1_marigold) 分别放入 `.tools/models/layerdiff3d` 和 `.tools/models/marigold`，各目录下应有 `model_index.json`。仅导入已有 PSD 时可跳过。
-4. 需要 Live2D 绑定时，从 [PSD2Live Releases](https://github.com/tsunehimatoi/psd2live/releases) 获取 Windows 便携版（本机使用 3.15.0），将 `PSD2Live.exe`、`app` 和 `runtime` 一起放在 `.tools/portable/` 下。仅拆层或绑定 Spine 时可以跳过。网页可能提示缺少未安装的组件。
-5. 双击 `3-run.bat` 打开 [本地网页](http://127.0.0.1:8770/)。等待任务完成后，在启动窗口按 Ctrl+C 停止服务。关闭浏览器不会停止服务。
+1. 安装 [Git for Windows](https://git-scm.com/download/win)、带 py 启动器的 [Python 3.12 x64](https://www.python.org/downloads/windows/) 及对应显卡驱动。
+2. 在 [主分支](https://github.com/213-errorhate/see-through-xpu) 选择 **Code → Download ZIP** 并完整解压，可获得两组脚本。也可下载上表对应的 1.2.0 软件包，用 7-Zip 解压包内 tools 目录中的 ZIP，内含已经应用补丁的 See-through 源码。请使用较短的新目录，旧版用户可复制模型文件夹，避免覆盖旧环境。
+3. 按表格双击对应的安装脚本。安装时联网获取固定版本的上游源码，应用并核对补丁，创建独立环境并下载 Live2D 预览资源。请先确认接受相关组件的使用条款。
+4. 双击表格中对应的模型下载脚本 下载约 13.5 GB 权重。已有模型可直接将完整的 [LayerDiff](https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d) 和 [Marigold](https://huggingface.co/24yearsold/seethroughv0.0.1_marigold) 分别放入 `.tools/models/layerdiff3d` 和 `.tools/models/marigold`，各目录下应有 `model_index.json`。仅导入已有 PSD 时可跳过。
+5. 需要 Live2D 绑定时，从 [PSD2Live Releases](https://github.com/tsunehimatoi/psd2live/releases) 获取 Windows 便携版（本机使用 3.15.0），将 `PSD2Live.exe`、`app` 和 `runtime` 一起放在 `.tools/portable/` 下。仅拆层或绑定 Spine 时可以跳过。网页可能提示缺少未安装的组件。
+6. 双击对应的启动脚本打开本地网页，检查页面顶部的显卡类型。等待任务完成后，在启动窗口按 Ctrl+C 停止服务。关闭浏览器不会停止服务。
 
 ## 从插画到模型
 

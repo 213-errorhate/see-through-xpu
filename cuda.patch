@@ -1,0 +1,48 @@
+--- a/inference/scripts/inference_psd.py
++++ b/inference/scripts/inference_psd.py
+@@ -1,4 +1,6 @@
+ # Modified for experimental Intel XPU inference.
++# Modified for CUDA device checks and memory release between stages.
++import gc
+ import os.path as osp
+ import argparse
+ import sys
+@@ -43,6 +45,12 @@
+         if not hasattr(torch, 'xpu') or not torch.xpu.is_available():
+             parser.error('Intel XPU unavailable. Check the Intel driver and XPU build of PyTorch.')
+         print('Intel XPU:', torch.xpu.get_device_name(0))
++    if args.device == 'cuda':
++        if not torch.cuda.is_available():
++            parser.error("CUDA unavailable. Check the NVIDIA driver and CUDA build of PyTorch.")
++        if not torch.cuda.is_bf16_supported(including_emulation=False):
++            parser.error("This pipeline requires native BF16 support on the NVIDIA GPU.")
++        print('NVIDIA CUDA:', torch.cuda.get_device_name(0))
+     srcp = args.srcp
+ 
+     if osp.isdir(srcp):
+@@ -62,6 +70,12 @@
+             print(f'LayerDiff peak XPU memory: {torch.xpu.max_memory_allocated() / 2**30:.2f} GiB')
+             inference_utils.release_xpu_pipelines()
+             torch.xpu.reset_peak_memory_stats()
++        else:
++            print(f'LayerDiff peak CUDA memory: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB')
++            inference_utils.layerdiff_pipeline = None
++            gc.collect()
++            torch.cuda.empty_cache()
++            torch.cuda.reset_peak_memory_stats()
+ 
+         print('running marigold...')
+         apply_marigold(srcp, args.repo_id_depth, save_dir=args.save_dir, seed=args.seed, disable_progressbar=args.disable_progressbar, \
+@@ -70,6 +84,12 @@
+         if args.device == 'xpu':
+             print(f'Marigold peak XPU memory: {torch.xpu.max_memory_allocated() / 2**30:.2f} GiB')
+             inference_utils.release_xpu_pipelines()
++        else:
++            print(f'Marigold peak CUDA memory: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB')
++            inference_utils.marigold_pipeline = None
++            gc.collect()
++            torch.cuda.empty_cache()
++            torch.cuda.reset_peak_memory_stats()
+ 
+         srcname = osp.basename(osp.splitext(srcp)[0])
+         saved = osp.join(args.save_dir, srcname)
