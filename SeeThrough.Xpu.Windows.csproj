@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <PackageId>SeeThrough.Xpu.Windows</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>213-errorhate; See-through contributors</Authors>
+    <Description>See-through source with Intel Arc XPU inference and Windows setup scripts. Extract tools/See-through-XPU.zip.</Description>
+    <RepositoryUrl>https://github.com/213-errorhate/see-through-xpu</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>BUILD.md</PackageReadmeFile>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <NoBuild>true</NoBuild>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="See-through-XPU.zip" Pack="true" PackagePath="tools/" />
+    <None Include="BUILD.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+</Project>

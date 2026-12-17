@@ -1,0 +1,23 @@
+name: Publish Windows XPU source package
+on:
+  push:
+    branches: [packages]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply patch to the tested upstream revision
+        run: |
+          curl -fsSL --retry 3 https://codeload.github.com/shitagaki-lab/see-through/zip/fc4440db7c076518e313f378e28b1504e9886a95 -o upstream.zip
+          python3 build.py upstream.zip
+          dotnet pack -o dist
+      - name: Publish to GitHub Packages
+        env:
+          PACKAGE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: dotnet nuget push dist/*.nupkg --source https://nuget.pkg.github.com/213-errorhate/index.json --api-key "$PACKAGE_TOKEN"
