@@ -1,0 +1,12 @@
+--- a/common/utils/inference_utils.py
++++ b/common/utils/inference_utils.py
+@@ -652,6 +652,9 @@
+             part_dict_list.append(v)
+     psd_depth_savep = osp.splitext(psd_savep)[0] + '_depth.psd'
+     part_dict_list.sort(key=lambda x: x['depth_median'], reverse=True)
++    from utils.eye_order import eye_order
++    names = [part.get('layer_name') or part.get('tag', '') for part in part_dict_list]
++    part_dict_list = [part_dict_list[i] for i in eye_order(names)]
+     save_psd(psd_savep, part_dict_list, frame_size[0], frame_size[1])
+     save_psd(psd_depth_savep, part_dict_list, frame_size[0], frame_size[1], mode='L', img_key='depth')
+     for pdict in tag2pinfo.values():

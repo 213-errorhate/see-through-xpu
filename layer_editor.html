@@ -1,0 +1,116 @@
+<style>
+  #editor .workspace{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(260px,1fr);gap:16px;margin:16px 0}
+  #editor h2{font-size:19px;margin:0 0 4px}
+  #editor p{margin:0;color:var(--dim);font-size:13px}
+  #editor button{padding:7px 12px;font-size:14px}
+  #editor .viewport{overflow:auto;height:430px;background:repeating-conic-gradient(#383e48 0 25%,#303640 0 50%) 0/24px 24px}
+  #editor canvas{display:block;width:100%}
+  #layerList{height:475px;overflow:auto}
+  #layerList div{display:flex;gap:6px;align-items:center;padding:5px;border-bottom:1px solid var(--line);cursor:grab}
+  #layerList span{flex:1;overflow-wrap:anywhere;font-size:13px}
+  #layerList .eye{color:#83d6be;background:#1a2a2d}
+  #layerList button{padding:4px 10px;background:#303949}
+  #layerList div.over{box-shadow:inset 0 2px var(--accent)}
+  #editor .row{gap:8px;margin:8px 0}
+  @media(max-width:680px){#editor .workspace{grid-template-columns:1fr}#editor .viewport,#layerList{height:300px}}
+</style>
+<div id="editor" class="card" hidden>
+  <h2>调整 PSD 图层顺序</h2>
+  <p>上方图层遮住下方图层。拖动或点箭头排序，眼部建议从上到下依次为睫毛、虹膜、眼白。</p>
+  <div class="workspace">
+    <div>
+      <div class="viewport"><canvas id="composite"></canvas></div>
+      <div class="row"><label for="zoom">缩放</label><input id="zoom" type="range" min="100" max="500" step="25" value="100"><span id="zoomText">100%</span></div>
+    </div>
+    <div id="layerList"></div>
+  </div>
+  <div class="row">
+    <label>绑定格式 <select id="editorFormat"><option value="live2d">Live2D</option><option value="spine">Spine 3.8</option></select></label>
+    <button class="ghost" id="fixEyes">修正眼部顺序</button>
+    <button class="ghost" id="resetLayers">恢复原顺序</button>
+    <button class="ghost" id="savePSD">下载当前 PSD</button>
+    <button id="confirmLayers">确认排序并绑定</button>
+  </div>
+  <p id="layerStatus" role="status"></p>
+</div>
+<script>
+async function openEditor(job){
+  $('#editorFormat').value=job.params.format||'live2d';
+  const {items,width,height,suggested}=job.layers;
+  const base='/api/jobs/'+job.id+'/';
+  const canvas=$('#composite'), ctx=canvas.getContext('2d'), list=$('#layerList');
+  const status=$('#layerStatus'), panel=$('#editor');
+  const original=items.map((_,i)=>i);
+  let order=[...(job.saved_order || suggested)],drag;
+  canvas.width=width;canvas.height=height;
+  const pictures=await Promise.all(items.map(async (item,i)=>{
+    if(!item.image)return null;
+    const pic=new Image();
+    pic.src=base+'layer/'+i;
+    await pic.decode();
+    return pic;
+  }));
+  function move(from,to){
+    order.splice(to,0,order.splice(from,1)[0]);
+    draw();
+  }
+  function draw(){
+    ctx.clearRect(0,0,width,height);
+    list.replaceChildren();
+    for(const [position,id] of order.entries()){
+      const item=items[id];
+      if(pictures[id])ctx.drawImage(pictures[id],item.x,item.y);
+      const row=document.createElement('div'),name=document.createElement('span');
+      const label=item.name.replace(/^eyewhite/,'眼白').replace(/^irides/,'虹膜').replace(/^eyelash/,'睫毛').replace(/^eyebrow/,'眉毛');
+      name.textContent=label===item.name?label:label+' · '+item.name;
+      if(label!==item.name)row.className='eye';
+      row.append(name);
+      row.draggable=true;
+      row.ondragstart=event=>{drag=position;event.dataTransfer.setData('text/plain',String(id))};
+      row.ondragover=event=>{event.preventDefault();row.classList.add('over')};
+      row.ondragleave=()=>row.classList.remove('over');
+      row.ondragend=()=>{drag=undefined};
+      row.ondrop=event=>{event.preventDefault();if(drag!==undefined)move(drag,position);drag=undefined};
+      for(const delta of [1,-1]){
+        const button=document.createElement('button');
+        button.textContent=delta===1?'↑':'↓';
+        button.setAttribute('aria-label',(delta===1?'上移 ':'下移 ')+item.name);
+        button.disabled=position+delta<0||position+delta>=order.length;
+        button.onclick=()=>move(position,position+delta);
+        row.append(button);
+      }
+      list.prepend(row);
+    }
+    status.textContent=order.every((n,i)=>n===original[i])?'当前为原始顺序':'预览已更新，原文件保留。';
+  }
+  $('#zoom').oninput=event=>{canvas.style.width=event.target.value+'%';$('#zoomText').textContent=canvas.style.width};
+  $('#zoom').value=100;canvas.style.width='100%';$('#zoomText').textContent='100%';
+  $('#resetLayers').onclick=()=>{order=[...original];draw()};
+  $('#fixEyes').onclick=()=>{
+    const eyes=suggested.filter(id=>/^(eyewhite|irides|eyelash|iris|sclera|pupil|眼白|眼底|虹膜|眼珠|瞳孔|睫毛)([-_][lr])?$/i.test(items[id].name.trim()));
+    const slots=new Set(eyes);
+    let index=0;
+    order=order.map(id=>slots.has(id)?eyes[index++]:id);
+    draw();
+  };
+  async function submit(bind){
+    panel.inert=true;
+    status.textContent='正在保存 PSD…';
+    try{
+      const response=await fetch(base+'order',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({order,bind,format:$('#editorFormat').value})});
+      const data=await response.json();
+      if(!response.ok)throw Error(data.error);
+      if(bind){panel.hidden=true;poll();return}
+      const link=document.createElement('a');
+      link.href=base+'psd';link.download='';link.click();
+      status.textContent='已保存当前顺序，可以继续调整。';
+    }catch(e){status.textContent=e.message}
+    finally{panel.inert=false}
+  }
+  $('#savePSD').onclick=()=>submit(false);
+  $('#confirmLayers').onclick=()=>submit(true);
+  draw();
+  panel.hidden=false;
+  panel.scrollIntoView({block:'start'});
+}
+</script>
