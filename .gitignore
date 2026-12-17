@@ -1,0 +1,10 @@
+.tools/
+output/
+see-through-main/
+__pycache__/
+*.zip
+*.psd
+*.safetensors
+obj/
+dist/
+bin/

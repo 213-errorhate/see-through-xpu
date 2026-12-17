@@ -1,0 +1,599 @@
+--- a/stack/serve.py
++++ b/stack/serve.py
+@@ -1,3 +1,4 @@
++# Modified for the See-through XPU web workflow and Spine 3.8 export.
+ #!/usr/bin/env python3
+ """Live2D 一站式服务：上传插画 → 自动拆层 → 自动绑定 → 下载 Live2D 模型。
+ 
+@@ -11,18 +12,33 @@
+ import mimetypes
+ import os
+ import shutil
++import secrets
+ import threading
+ import time
+ import traceback
+ import uuid
+ import webbrowser
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+-from urllib.parse import parse_qs, urlparse
++from urllib.parse import parse_qs, urlparse, quote, unquote
++from pathlib import Path
++from concurrent.futures import ThreadPoolExecutor
++import sys
++
++XPU_ROOT = os.getenv("LIVE2D_XPU_ROOT")
++if XPU_ROOT:
++    sys.path.insert(0, XPU_ROOT)
++    import run_xpu
++    import psd_order
++    import spine_bind
++    os.environ["PSD2LIVE_APP"] = str(run_xpu.root / ".tools/portable")
++    worker = ThreadPoolExecutor(max_workers=1)
+ 
+ HERE = os.path.dirname(os.path.abspath(__file__))
+ import pipeline  # noqa: E402
+ 
+ JOBS_DIR = os.path.join(HERE, "jobs")
++if XPU_ROOT:
++    JOBS_DIR = str(run_xpu.root / "output/web")
+ MAX_UPLOAD = 64 * 1024 * 1024
+ 
+ _jobs: dict[str, dict] = {}
+@@ -75,8 +91,13 @@
+                 return None
+             # 选体积最大的那个（避免选到缩略图）
+             target = max(names, key=lambda n: z.getinfo(n).file_size)
+-            z.extract(target, dest)
+-            return os.path.join(dest, target)
++            if z.getinfo(target).file_size > 512 * 1024 * 1024:
++                return None
++            os.makedirs(dest, exist_ok=True)
++            path = os.path.join(dest, "layers" + os.path.splitext(target)[1])
++            with z.open(target) as source, open(path, "wb") as output:
++                shutil.copyfileobj(source, output)
++            return path
+     except Exception:
+         return None
+ 
+@@ -102,7 +123,43 @@
+             _update(job_id, stage=p["stage"], progress=p["progress"], message=p.get("message", ""))
+ 
+         common = dict(on_progress=on_progress, on_log=lambda m: _append_log(job_id, m))
+-        if is_psd:
++        if XPU_ROOT:
++            started = time.monotonic()
++            psd = Path(image_path)
++            review = params.get("review", False)
++            if not is_psd:
++                def progress(value, message):
++                    _update(job_id, progress=value, message=message)
++                    _append_log(job_id, message)
++                psd = run_xpu.split_image(psd, Path(out_dir) / "layers", progress=progress, **{k:v for k,v in params.items() if k not in ("review", "format")})
++                actual = 768 if psd.parent.name == "retry-768" else params["resolution"]
++                _update(job_id, actual_resolution=actual)
++            if review:
++                _update(job_id, message="准备图层预览", psd=str(psd))
++                layers = psd_order.process(psd, Path(out_dir) / "preview")
++                _update(job_id, status="review", stage="review", message="请确认图层顺序",
++                        layers=layers, source_psd=str(psd), generated=not is_psd,
++                        before_review=time.monotonic()-started, progress=.9)
++                return
++            _update(job_id, psd=str(psd))
++            resumed = _jobs[job_id].get("source_psd")
++            if params.get("format") == "spine":
++                result = spine_bind.bind(psd, out_dir, span=(0 if is_psd and not resumed else .90, 1), **common)
++            else:
++                try:
++                    result = pipeline.run_from_psd(str(psd), out_dir, span=(0 if is_psd and not resumed else .90, 1), **common)
++                except RuntimeError as exc:
++                    if (is_psd and not _jobs[job_id].get("generated")) or not params["tblr_split"] or "single-eye forms require the source parent" not in str(exc):
++                        raise
++                    note = "左右分层与绑定冲突，已改用 PSD2Live 自动识别左右。下载的 PSD 保留原始拆分。"
++                    _append_log(job_id, note)
++                    _update(job_id, message=note, binding_note=note)
++                    alternate = run_xpu.binding_copy(Path(resumed) if resumed else psd)
++                    if resumed:
++                        alternate = psd_order.match_binding(alternate, _jobs[job_id])
++                    result = pipeline.run_from_psd(str(alternate), str(alternate.parent), span=(.91, 1), **common)
++            result["seconds"] = round(time.monotonic() - started + _jobs[job_id].get("before_review", 0), 1)
++        elif is_psd:
+             # 已是分层 PSD：跳过在线拆层，纯本地绑定，不消耗任何额度
+             _append_log(job_id, "检测到分层 PSD，跳过在线拆层，直接绑定")
+             result = pipeline.run_from_psd(image_path, out_dir, **common)
+@@ -117,8 +174,12 @@
+         _update(job_id, status="done", stage="done", progress=1.0,
+                 message=f"完成，用时 {result['seconds']}s",
+                 result={k: v for k, v in result.items() if k in
+-                        ("name", "psd", "model_dir", "moc3", "zip", "seconds", "files")})
++                        ("name", "psd", "model_dir", "moc3", "skeleton", "zip", "seconds", "files")})
+     except Exception as e:
++        if XPU_ROOT and isinstance(e, run_xpu.XpuMemoryError):
++            _update(job_id, status="error", error=str(e))
++            _append_log(job_id, str(e))
++            return
+         _update(job_id, status="error", error=f"{type(e).__name__}: {e}")
+         _append_log(job_id, f"❌ {type(e).__name__}: {e}")
+         _append_log(job_id, traceback.format_exc()[-1500:])
+@@ -162,6 +223,14 @@
+                 ok, detail = True, "psd2live 就绪"
+             except Exception as e:
+                 ok, detail = False, str(e)
++            if XPU_ROOT:
++                try:
++                    run_xpu.model_paths()
++                    if not run_xpu.python.is_file():
++                        raise FileNotFoundError("缺少 XPU 运行环境")
++                except Exception as e:
++                    ok, detail = False, str(e)
++                return self._json(200 if ok else 503, {"ok": ok, "detail": detail, "backend": "xpu"})
+             sc = pipeline.seethrough_client
+             cur = sc._backend(sc.DEFAULT_BACKEND)
+             return self._json(200 if ok else 503, {
+@@ -190,6 +259,8 @@
+             return self._json(404, {"error": f"vendor 资源不存在: {fname}"})
+ 
+         if path == "/api/backends":
++            if XPU_ROOT:
++                return self._json(200, {"backends": [{"label":"Intel XPU", "ok":True, "reason":"本地模式"}]})
+             return self._json(200, {"backends": pipeline.seethrough_client.check_all_backends()})
+ 
+         if path == "/api/jobs":
+@@ -206,9 +277,25 @@
+                 job = _jobs.get(job_id)
+             if not job:
+                 return self._json(404, {"error": "任务不存在"})
++            if action.startswith("layer/") and job.get("layers"):
++                index = action[6:]
++                if index.isdecimal() and len(index) < 7:
++                    image = Path(JOBS_DIR) / job_id / "preview" / (index + ".png")
++                    if image.is_file():
++                        return self._send(200, image.read_bytes(), "image/png")
++                return self._json(404, {"error":"预览不存在"})
++            if action == "spine-preview" and (job.get("result") or {}).get("skeleton"):
++                preview = Path(JOBS_DIR) / job_id / "spine-preview.html"
++                if preview.is_file():
++                    return self._send(200, preview.read_bytes(), "text/html; charset=utf-8")
++                return self._json(404, {"error":"预览不存在"})
+             if action.startswith("model"):
+                 return self._serve_model(job, action[len("model"):].lstrip("/"))
+ 
++            if action == "psd" and job.get("psd"):
++                psd = Path(job["psd"])
++                return self._send(200, psd.read_bytes(), "application/octet-stream",
++                                  {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(psd.name)})
+             if action == "download":
+                 return self._download(job)
+             if action == "":
+@@ -223,11 +310,11 @@
+         zip_path = job["result"].get("zip") or ""
+         if not os.path.isfile(zip_path):
+             return self._json(404, {"error": "模型包不存在"})
+-        fname = f"{job['name']}-live2d.zip"
++        fname = Path(zip_path).name
+         with open(zip_path, "rb") as f:
+             data = f.read()
+         self._send(200, data, "application/zip",
+-                   {"Content-Disposition": f'attachment; filename="{fname}"'})
++                   {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(fname)})
+ 
+ 
+     def _serve_model(self, job: dict, rel: str):
+@@ -244,7 +331,7 @@
+                 for dp, _, fs in os.walk(base) for f in fs
+             )
+             return self._json(200, {"dir": os.path.basename(base), "files": files})
+-        target = os.path.realpath(os.path.join(base, rel))
++        target = os.path.realpath(os.path.join(base, unquote(rel)))
+         # 防目录穿越
+         if not target.startswith(base + os.sep) or not os.path.isfile(target):
+             return self._json(404, {"error": "文件不存在"})
+@@ -252,9 +339,87 @@
+         with open(target, "rb") as f:
+             return self._send(200, f.read(), ctype)
+ 
++    def _order(self, job_id):
++        length = int(self.headers.get("Content-Length") or 0)
++        if not 0 < length <= 128 * 1024:
++            return self._json(400, {"error":"无效请求"})
++        try:
++            data = json.loads(self.rfile.read(length))
++            order, bind = data["order"], data["bind"]
++            if type(bind) is not bool or not isinstance(order, list) or any(type(n) is not int for n in order):
++                raise ValueError
++        except (KeyError, ValueError, TypeError):
++            return self._json(400, {"error":"图层参数错误"})
++        with _lock:
++            job = _jobs.get(job_id)
++            if not job or job["status"] != "review" or job.get("saving"):
++                return self._json(409, {"error":"当前任务未处于排序状态，请刷新页面"})
++            if sorted(order) != list(range(len(job["layers"]["items"]))):
++                return self._json(400, {"error":"图层顺序不完整"})
++            target = data.get("format", job["params"].get("format", "live2d"))
++            if target not in ("live2d", "spine"):
++                return self._json(400, {"error":"不支持的绑定格式"})
++            job["saving"] = True
++        folder = Path(JOBS_DIR) / job_id
++        try:
++            psd = psd_order.process(job["source_psd"], folder / "edited", order)
++            _update(job_id, psd=psd, saved_order=order)
++            if bind:
++                _update(job_id, params=dict(job["params"], format=target), status="queued", stage="queued", message="等待绑定")
++                worker.submit(_run_job, job_id, psd, str(folder), dict(job["params"], review=False))
++        except Exception as exc:
++            return self._json(400, {"error":str(exc)})
++        finally:
++            _update(job_id, saving=False)
++        return self._json(200, {"ok":True})
++
++    def _regenerate(self, parent_id, target):
++        with _lock:
++            parent = _jobs.get(parent_id)
++            if not parent or not parent.get("original_image"):
++                return self._json(404, {"error": "找不到任务原图，请重新选择插画"})
++            if parent["status"] not in ("review", "done", "error") or parent.get("saving"):
++                return self._json(409, {"error": "当前任务仍在处理，请稍后重试"})
++            if target not in ("live2d", "spine"):
++                return self._json(400, {"error": "请选择绑定格式"})
++            previous = _jobs.get(parent.get("retry_id"))
++            if previous and previous["status"] in ("queued", "running"):
++                return self._json(202, {"id": previous["id"]})
++            if parent.get("regenerating"):
++                return self._json(409, {"error": "正在创建新版本"})
++            parent["regenerating"] = True
++        try:
++            source = Path(JOBS_DIR) / parent_id / parent["original_image"]
++            if not source.is_file():
++                return self._json(404, {"error": "原图已移走，请重新选择插画"})
++            params = parent["params"].copy()
++            params["seed"] = (params["seed"] + 1 + secrets.randbelow(2**32 - 1)) % 2**32
++            params["resolution"] = parent.get("actual_resolution", params["resolution"])
++            params.update(review=True, format=target)
++            job_id = _new_job(parent["name"], params)
++            directory = Path(JOBS_DIR) / job_id
++            try:
++                directory.mkdir()
++                image = directory / source.name
++                shutil.copyfile(source, image)
++                _update(job_id, original_image=image.name, previous_id=parent_id)
++                _append_log(job_id, f"使用原图重新拆层 · 随机种子 {params['seed']}")
++                worker.submit(_run_job, job_id, str(image), str(directory), params)
++            except Exception as exc:
++                _update(job_id, status="error", error=str(exc))
++                return self._json(500, {"error": f"重新生成失败：{exc}"})
++            _update(parent_id, retry_id=job_id)
++            return self._json(202, {"id": job_id})
++        finally:
++            _update(parent_id, regenerating=False)
++
+     def do_POST(self):
+         u = urlparse(self.path)
+         path, qs = u.path, parse_qs(u.query)
++        if XPU_ROOT and path.startswith("/api/jobs/") and path.endswith("/regenerate"):
++            return self._regenerate(path.split("/")[3], qs.get("format", ["live2d"])[0])
++        if XPU_ROOT and path.startswith("/api/jobs/") and path.endswith("/order"):
++            return self._order(path.split("/")[3])
+         if path != "/api/jobs":
+             return self._json(404, {"error": "not found"})
+ 
+@@ -270,11 +435,28 @@
+             return self._json(400, {"error": "只支持 png / jpg / webp / bmp / psd / zip"})
+ 
+         data = self.rfile.read(length)
+-        job_id = _new_job(os.path.splitext(safe)[0], {
++        if XPU_ROOT:
++            try:
++                resolution = int(qs.get("resolution", ["768"])[0])
++                steps = int(qs.get("steps", ["30"])[0])
++                seed = int(qs.get("seed", ["42"])[0])
++                if not (256 <= resolution <= 2048 and resolution % 64 == 0 and 1 <= steps <= 100 and 0 <= seed < 2**32):
++                    raise ValueError
++            except ValueError:
++                return self._json(400, {"error":"分辨率需为 256–2048 的 64 倍数，步数 1–100，种子 0–4294967295"})
++            target = qs.get("format", ["live2d"])[0]
++            if target not in ("live2d", "spine"):
++                return self._json(400, {"error":"不支持的绑定格式"})
++            params = dict(resolution=resolution, steps=steps, seed=seed, format=target,
++                          review=qs.get("review", ["false"])[0] == "true",
++                          tblr_split=qs.get("tblr_split", ["false"])[0] == "true")
++        else:
++            params = {
+             "resolution": float((qs.get("resolution") or ["1280"])[0]),
+             "seed": float((qs.get("seed") or ["42"])[0]),
+             "tblr_split": (qs.get("tblr_split") or ["false"])[0].lower() == "true",
+-        })
++        }
++        job_id = _new_job(os.path.splitext(safe)[0], params)
+         job_dir = os.path.join(JOBS_DIR, job_id)
+         os.makedirs(job_dir, exist_ok=True)
+         image_path = os.path.join(job_dir, safe)
+@@ -282,6 +464,11 @@
+             f.write(data)
+         _append_log(job_id, f"已接收 {safe}（{length / 1024:.0f} KB）")
+ 
++        if XPU_ROOT:
++            if not safe.lower().endswith((".psd", ".psb", ".zip")):
++                _update(job_id, original_image=safe)
++            worker.submit(_run_job, job_id, image_path, job_dir, params)
++            return self._json(202, {"id":job_id})
+         t = threading.Thread(target=_run_job, args=(job_id, image_path, job_dir, _jobs[job_id]["params"]),
+                              daemon=True, name=f"job-{job_id}")
+         t.start()
+@@ -310,9 +497,10 @@
+   #drop:hover,#drop.over{border-color:var(--accent);background:#1b2231}
+   #drop .big{font-size:17px;margin-bottom:6px}
+   #drop .small{color:var(--dim);font-size:13px}
+-  #preview{max-width:180px;max-height:180px;border-radius:8px;margin-top:14px;display:none}
++  #preview{margin:14px auto 0;max-width:180px;max-height:180px;border-radius:8px;margin-top:14px;display:none}
+   .row{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-top:16px}
+   label{font-size:13px;color:var(--dim)}
++  select{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:14px}
+   input[type=number]{background:#0e1116;border:1px solid var(--line);color:var(--fg);
+         border-radius:8px;padding:7px 10px;width:96px;font:inherit;font-size:14px}
+   button{background:var(--accent);color:#fff;border:0;border-radius:9px;padding:11px 22px;
+@@ -331,6 +519,7 @@
+         padding:11px 22px;border-radius:9px;font-weight:700;margin-right:10px}
+   .files{font-size:13px;color:var(--dim);margin-top:12px}
+   .files code{color:#9fb0c7;font-size:12px}
++  .files,.meta{overflow-wrap:anywhere} a.dl{margin-bottom:8px}
+   .hidden{display:none}
+ </style>
+ </head>
+@@ -338,6 +527,7 @@
+ <div class="wrap">
+   <h1>Live2D 一站式流水线</h1>
+   <div class="sub">单张插画 → 自动拆层 → 自动绑定 → 可用的 Live2D 模型（.moc3 / .cmo3）</div>
++  <div id="local" hidden style="color:var(--ok);margin-bottom:16px">Intel Arc A750 · XPU 本地处理</div>
+   <div class="pipe">
+     <b>see-through</b><span>图层拆分</span> <span>→</span>
+     <b>分层 PSD</b> <span>→</span>
+@@ -351,26 +541,38 @@
+   <div class="card">
+     <div id="drop">
+       <div class="big">拖入插画，或点击选择</div>
+-      <div class="small">PNG / JPG / WEBP / BMP → 自动拆层+绑定<br>已有分层 <b>PSD</b>（或含 PSD 的 <b>zip</b>）→ 跳过拆层直接绑定，不消耗额度</div>
++      <div class="small">PNG / JPG / WEBP / BMP → 自动拆层+绑定<br>已有分层 <b>PSD</b>（或含 PSD 的 <b>zip</b>）→ 跳过拆层直接绑定</div>
+       <img id="preview" alt="">
+     </div>
+     <div class="row">
+       <div><label>拆分分辨率</label><br><input type="number" id="res" value="1280" min="256" max="2048" step="64"></div>
++      <div id="stepRow" hidden><label for="steps">推理步数</label><br><input type="number" id="steps" value="30" min="1" max="100"></div>
+       <div><label>随机种子</label><br><input type="number" id="seed" value="42"></div>
+       <div><label>左右拆分</label><br>
+         <select id="tblr" style="background:#0e1116;border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:7px 10px;font:inherit">
+           <option value="false">否</option><option value="true">是（手/眼分开）</option>
+         </select></div>
++      <div hidden id="formatRow"><label for="format">绑定格式</label><br>
++        <select id="format"><option value="live2d">Live2D</option><option value="spine">Spine 3.8</option></select></div>
++      <label id="reviewOption" hidden><input type="checkbox" id="review" checked> 绑定前调整图层</label>
+       <div style="align-self:flex-end"><button id="go" disabled>开始生成</button></div>
+     </div>
+   </div>
+ 
++  <div hidden id="memory" style="margin:0 0 16px;color:#ecbd77;font-size:14px" role="status"></div>
+   <div class="card hidden" id="progcard">
+     <div class="meta"><span id="stage">准备中</span><span id="pct">0%</span></div>
+     <div class="bar"><i id="bar"></i></div>
+     <div class="meta"><span id="msg"></span><span id="elapsed"></span></div>
+     <div class="logs" id="logs"></div>
++    <div id="versionTools" hidden style="margin-top:14px">
++      <button id="regenerate" class="ghost" hidden>重新生成 PSD</button>
++      <span id="versionSeed" style="font-size:13px;color:var(--dim)"></span>
++      <a id="previousVersion" hidden target="_blank" rel="noopener" style="color:#91b4ff">查看上一版</a>
++      <div id="retryError" class="err" role="alert"></div>
++    </div>
+     <div id="result" class="hidden" style="margin-top:16px">
++      <a class="dl" id="psd" style="display:none" href="#">下载分层 PSD</a>
+       <a class="dl" id="dl" href="#">下载模型包 (.zip)</a>
+       <a class="dl" id="pv" href="#" target="_blank"
+          style="background:#5b8cff;color:#fff">预览模型</a>
+@@ -380,13 +582,36 @@
+ </div>
+ 
+ <script>
+-let file=null, jobId=null, timer=null, t0=0;
++let busy=false, file=null, jobId=null, timer=null;
+ const $ = s => document.querySelector(s);
+ const link=(h,t)=>'<a href="'+h+'" target="_blank" style="color:#5b8cff">'+t+'</a>';
+ const code=s=>'<code style="color:#9fb0c7">'+s+'</code>';
+ 
+ fetch('/api/health').then(r=>r.json()).then(h=>{
+   const w=$('#tokenwarn');
++  if(h.backend==='xpu'){
++    $('#local').hidden=false;
++    $('#stepRow').hidden=false;
++    $('#reviewOption').hidden=false;
++    $('#formatRow').hidden=false;
++    document.title=$('h1').textContent='Live2D / Spine 自动绑定';
++    $('.sub').textContent='从单张插画或分层 PSD 生成 Live2D 或 Spine 3.8 模型';
++    $('.pipe').style.display='none';
++    $('#format').onchange=()=>{$('#editorFormat').value=$('#format').value};
++    $('#editorFormat').onchange=()=>{$('#format').value=$('#editorFormat').value};
++    $('#format').disabled=busy;
++    $('#drop .small').textContent='上传插画自动拆层，或直接选择已有 PSD / ZIP 调整图层';
++    const res=$('#res');
++    if(!jobId)res.value=768;
++    res.oninput=()=>{
++      const hint=$('#memory');
++      hint.hidden=res.disabled||Number(res.value)<=768;
++      hint.textContent=(Number(res.value)>1024?'A750 在 2048 px 下曾耗尽显存，建议选 768 或 1024 px。':'')+
++        '深度估计最高使用 768 px。显存不足时会自动改用 768 px 拆层并重试一次。';
++    };
++    if(!h.ok){w.textContent=h.detail;w.classList.remove('hidden')}
++    return;
++  }
+   w.innerHTML = (h.has_token
+       ? '✅ 在线额度已配置（'+h.backend_label+'）'
+       : '⚠️ <b>未配置在线额度 token</b>：匿名额度每天仅 1~2 次，极易用尽。<br>'
+@@ -416,53 +641,126 @@
+ drop.addEventListener('drop',ev=>{const f=ev.dataTransfer.files[0];f&&pick(f)});
+ 
+ function pick(f){
++  if(busy)return;
++  $('#result').classList.add('hidden');
+   const ext=(f.name.split('.').pop()||'').toLowerCase();
+   if(!f.type.startsWith('image/') && !['psd','psb','zip'].includes(ext)){alert('请选择图片、分层 PSD 或 zip');return}
++  $('#versionTools').hidden=true;
+   file=f; $('#go').disabled=false;
+   const r=new FileReader(); r.onload=e=>{$('#preview').src=e.target.result;$('#preview').style.display='block'};
+-  r.readAsDataURL(f);
++  $('#preview').style.display='none';
++  const layered=['psd','psb','zip'].includes(ext);
++  for(const field of ['#steps','#res','#seed','#tblr'])$(field).disabled=layered;
++  $('#res').oninput?.();
++  const buttonText=()=>$('#go').textContent=$('#review').checked&&!$('#reviewOption').hidden?(layered?'调整图层':'拆层并预览'):(layered?'开始绑定':'开始生成');
++  $('#review').onchange=buttonText;
++  buttonText();
++  if(!layered)r.readAsDataURL(f);
+   $('#drop .big').textContent=f.name;
+   $('#drop .small').textContent=(f.size/1024).toFixed(0)+' KB';
+ }
+ 
+ $('#go').onclick=async()=>{
+-  if(!file)return;
++  if(!file||busy)return;
++  busy=true;
++  $('#versionTools').hidden=true;
++  $('#format').disabled=true;
+   $('#go').disabled=true; $('#progcard').classList.remove('hidden');
+   $('#result').classList.add('hidden'); $('#logs').textContent=''; 
+-  const q=new URLSearchParams({name:file.name,resolution:$('#res').value,seed:$('#seed').value,tblr_split:$('#tblr').value});
++  const q=new URLSearchParams({name:file.name,format:$('#format').value,review:$('#review').checked,steps:$('#steps').value,resolution:$('#res').value,seed:$('#seed').value,tblr_split:$('#tblr').value});
+   try{
+     const r=await fetch('/api/jobs?'+q,{method:'POST',body:file});
+     const j=await r.json();
+     if(!r.ok)throw new Error(j.error||'提交失败');
+-    jobId=j.id; t0=Date.now(); poll();
+-  }catch(e){ showErr(e.message); $('#go').disabled=false; }
++    jobId=j.id; location.hash=jobId; poll();
++  }catch(e){ busy=false; $('#format').disabled=false; showErr(e.message); $('#go').disabled=false; }
+ };
+ 
++function showVersions(job){
++  const tools=$('#versionTools');
++  tools.hidden=!job.original_image;
++  if(tools.hidden)return;
++  const review=job.status==='review';
++  const retry=$('#regenerate');
++  retry.hidden=!['review','done','error'].includes(job.status);
++  $('#versionSeed').textContent='种子 '+job.params.seed+(retry.hidden?'':' · 换种子另存一版');
++  $('#previousVersion').hidden=!job.previous_id;
++  if(job.previous_id)$('#previousVersion').href='/#'+job.previous_id;
++  (review?$('#editor'):$('#progcard')).append(tools);
++  if(!file){
++    $('#res').value=job.actual_resolution||job.params.resolution;
++    $('#res').oninput?.();
++    $('#steps').value=job.params.steps;
++    $('#seed').value=job.params.seed;
++    $('#tblr').value=String(job.params.tblr_split);
++    $('#drop .big').textContent=job.original_image;
++    $('#drop .small').textContent=job.previous_id?'使用上一版原图':'当前任务原图';
++  }
++  retry.onclick=async()=>{
++    retry.disabled=true;
++    $('#retryError').textContent='';
++    const target=review?$('#editorFormat').value:$('#format').value;
++    try{
++      const response=await fetch('/api/jobs/'+job.id+'/regenerate?format='+target,{method:'POST'});
++      const data=await response.json();
++      if(!response.ok)throw Error(data.error);
++      location.assign('/?version='+data.id+'#'+data.id);
++    }catch(e){
++      $('#retryError').textContent=e.message;
++      retry.disabled=false;
++    }
++  };
++}
++
+ function showErr(m){ $('#stage').textContent='失败'; $('#stage').className='err'; $('#msg').textContent=m; }
+ 
++if(/^#[a-f0-9]{12}$/.test(location.hash)){
++  jobId=location.hash.slice(1);
++  busy=true;
++  $('#progcard').classList.remove('hidden');
++  poll();
++}
+ function poll(){
+   clearTimeout(timer);
+   timer=setTimeout(async()=>{
+     try{
+       const r=await fetch('/api/jobs/'+jobId); const j=await r.json();
+-      $('#stage').textContent={queued:'排队中','layer-split':'① 图层拆分（在线）',rigging:'② 自动绑定（本地）',done:'完成'}[j.stage]||j.stage;
++      if(!r.ok){busy=false;$('#format').disabled=false;showErr(j.error);$('#go').disabled=false;return;}
++      $('#stage').textContent={queued:'排队中','layer-split':'图层拆分',rigging:'自动绑定',done:'完成'}[j.stage]||j.stage;
+       $('#stage').className = j.status==='done'?'done':(j.status==='error'?'err':'');
+       $('#pct').textContent=Math.round(j.progress*100)+'%';
+       $('#bar').style.width=(j.progress*100)+'%';
+-      $('#msg').textContent=j.message||'';
+-      $('#elapsed').textContent=((Date.now()-t0)/1000).toFixed(0)+'s';
++      $('#msg').textContent=(j.message||'')+(j.actual_resolution?' · 实际拆层 '+j.actual_resolution+' px':'');
++      $('#elapsed').textContent=(j.result?.seconds??(Date.now()/1000-j.created)).toFixed(0)+'s';
+       if(j.logs)$('#logs').textContent=j.logs.join('\n');
+       $('#logs').scrollTop=$('#logs').scrollHeight;
++      if(j.params?.format){
++        $('#format').value=j.params.format;
++        $('#format').disabled=['running','queued'].includes(j.status);
++      }
++      showVersions(j);
++      if(j.status==='review'){
++        $('#stage').textContent='调整图层';
++        try{await openEditor(j)}catch(e){showErr('预览加载失败，请刷新页面。'+e.message)}
++        return;
++      }
+       if(j.status==='done'){
++        $('#psd').style.display=j.psd?'inline-block':'none';
++        $('#psd').href='/api/jobs/'+jobId+'/psd';
+         $('#dl').href='/api/jobs/'+jobId+'/download';
+-        $('#pv').href='/preview?job='+jobId;
++        const spine=Boolean(j.result.skeleton);
++        $('#pv').href=spine?'/api/jobs/'+jobId+'/spine-preview':'/preview?job='+jobId;
++        $('#pv').textContent=spine?'预览 Spine 动画':'预览 Live2D 模型';
++        $('#dl').textContent=spine?'下载 Spine 3.8 模型包':'下载 Live2D 模型包';
+         $('#files').innerHTML='<code>'+j.result.model_dir+'</code>'
+-          + '<br>主文件: <code>'+j.result.moc3.split('/').pop()+'</code>'
++          + '<br>主文件: <code>'+(j.result.skeleton||j.result.moc3).split(/[\\/]/).pop()+'</code>'
+           + '<br>共 '+(j.result.files?j.result.files.length:0)+' 个文件';
++        if(spine)$('#files').append(document.createElement('br'),'解压后在 Spine 3.8 选择「导入数据」，打开 skeleton.json。请保留 images 文件夹。网页预览使用 4.2 播放器。');
++        if(j.binding_note) $('#files').append(document.createElement('br'),j.binding_note);
+         $('#result').classList.remove('hidden');
+-        $('#go').disabled=false; return;
++        busy=false; $('#go').disabled=!file; return;
+       }
+-      if(j.status==='error'){ showErr(j.error); $('#go').disabled=false; return; }
++      if(j.status==='error'){ showErr(j.error); busy=false; $('#go').disabled=!file; return; }
+       poll();
+     }catch(e){ poll(); }
+   }, 1200);
+@@ -473,6 +771,10 @@
+ """
+ 
+ 
++if XPU_ROOT:
++    editor = (Path(XPU_ROOT) / "layer_editor.html").read_text(encoding="utf8")
++    INDEX_HTML = INDEX_HTML.replace('  <div class="card hidden" id="progcard">', editor + '  <div class="card hidden" id="progcard">')
++
+ def main() -> int:
+     ap = argparse.ArgumentParser(description="Live2D 一站式服务")
+     ap.add_argument("--port", type=int, default=8770)
+@@ -486,12 +788,15 @@
+         print(f"✅ psd2live 就绪: {exe} {' '.join(prefix)}")
+     except Exception as e:
+         print(f"⚠️  {e}")
+-    sc = pipeline.seethrough_client
+-    cur = sc._backend(sc.DEFAULT_BACKEND)
+-    print(f"✅ 拆层后端: {cur['label']}（{sc.DEFAULT_BACKEND}）"
+-          + ("" if cur["token"] else "  ⚠️ 未配置 token —— 匿名额度每天仅 1~2 次"))
+-    if not cur["token"]:
+-        print(f"   配置（免费）: export {cur['token_env']}=<token>   {cur['signup']}")
++    if XPU_ROOT:
++        print("Intel Arc XPU · 本地拆层")
++    else:
++        sc = pipeline.seethrough_client
++        cur = sc._backend(sc.DEFAULT_BACKEND)
++        print(f"✅ 拆层后端: {cur['label']}（{sc.DEFAULT_BACKEND}）"
++              + ("" if cur["token"] else "  ⚠️ 未配置 token —— 匿名额度每天仅 1~2 次"))
++        if not cur["token"]:
++            print(f"   配置（免费）: export {cur['token_env']}=<token>   {cur['signup']}")
+     url = f"http://{a.host}:{a.port}"
+     print(f"\n🚀 服务已启动: {url}\n")
+     if a.open:
