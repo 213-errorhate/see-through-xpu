@@ -1,4 +1,4 @@
-name: Publish Windows XPU source package
+name: Publish Windows CUDA and XPU source packages
 on:
   push:
     branches: [packages]
@@ -16,8 +16,9 @@ jobs:
         run: |
           curl -fsSL --retry 3 https://codeload.github.com/shitagaki-lab/see-through/zip/fc4440db7c076518e313f378e28b1504e9886a95 -o upstream.zip
           python3 build.py upstream.zip
-          dotnet pack -o dist
+          dotnet pack -o dist -p:Gpu=CUDA
+          dotnet pack -o dist -p:Gpu=XPU
       - name: Publish to GitHub Packages
         env:
           PACKAGE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: dotnet nuget push dist/*.nupkg --source https://nuget.pkg.github.com/213-errorhate/index.json --api-key "$PACKAGE_TOKEN"
+        run: dotnet nuget push "dist/*.nupkg" --skip-duplicate --source https://nuget.pkg.github.com/213-errorhate/index.json --api-key "$PACKAGE_TOKEN"

@@ -1,4 +1,4 @@
-"""Run local See-through on an Intel GPU, optionally binding the result."""
+"""Run local See-through on Intel XPU or NVIDIA CUDA, optionally binding the result."""
 import argparse
 import os
 from pathlib import Path
@@ -12,7 +12,11 @@ from collections import deque
 root = Path(__file__).resolve().parent
 repo = root / "see-through-main"
 models = root / ".tools" / "models"
-python = root / ".tools" / "xpu" / "Scripts" / "python.exe"
+device = os.environ.get("SEE_THROUGH_DEVICE", "xpu").lower()
+if device not in ("xpu", "cuda"):
+    raise ValueError("SEE_THROUGH_DEVICE must be xpu or cuda")
+label = "NVIDIA CUDA" if device == "cuda" else "Intel XPU"
+python = root / ".tools" / device / "Scripts" / "python.exe"
 
 
 def bind(psd):
@@ -38,7 +42,7 @@ def main():
         return
     output = root / "output"
     output.mkdir(exist_ok=True)
-    job = Path(tempfile.mkdtemp(dir=output, prefix="xpu-"))
+    job = Path(tempfile.mkdtemp(dir=output, prefix=device+"-"))
     psd = split_image(args.image, job, args.resolution, args.steps)
     print(psd, flush=True)
     if args.rig:
@@ -61,7 +65,7 @@ def model_paths():
     return paths
 
 
-class XpuMemoryError(RuntimeError):
+class GpuMemoryError(RuntimeError):
     pass
 
 
@@ -82,7 +86,7 @@ def binding_copy(psd):
 def split_image(image, job, resolution=768, steps=30, seed=42, tblr_split=False, progress=None):
     try:
         return _split_once(image, job, resolution, steps, seed, tblr_split, progress)
-    except XpuMemoryError:
+    except GpuMemoryError:
         if progress is None or resolution <= 768:
             raise
     # A new process releases the failed allocation. Keep partial layers out of the retry.
@@ -97,7 +101,7 @@ def _split_once(image, job, resolution, steps, seed, tblr_split, progress):
     cmd = [
         str(python), "-u", str(repo / "inference/scripts/inference_psd.py"),
         "--srcp", str(image.resolve()), "--save_dir", str(job.resolve()),
-        "--device", "xpu", "--group_offload", "--save_to_psd",
+        "--device", device, "--group_offload", "--save_to_psd",
         "--repo_id_layerdiff", str(paths["layerdiff3d"]),
         "--repo_id_depth", str(paths["marigold"]),
         "--resolution", str(resolution), "--resolution_depth", str(min(resolution, 768)),
@@ -148,10 +152,11 @@ def stream_inference(cmd, env, progress, resolution):
         if proc.wait():
             detail = "\n".join(tail)
             if any(marker in detail.lower() for marker in (
+                "cuda out of memory", "cuda error: out of memory", "cuda_error_out_of_memory",
                 "ur_result_error_out_of_device_memory", "xpu out of memory",
                 "xpu error: out of memory", "xpu backend out of memory",
             )):
-                raise XpuMemoryError(
+                raise GpuMemoryError(
                     f"显卡显存不足，无法完成 {resolution} px 拆层。请关闭其他占用显存的程序，或降低拆分分辨率后重试。"
                 )
             raise RuntimeError(detail[-1200:])

@@ -1,10 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
-    <PackageId>SeeThrough.Xpu.Windows</PackageId>
-    <Version>1.1.0</Version>
+    <Gpu Condition="'$(Gpu)' == ''">XPU</Gpu>
+    <PackageId Condition="'$(Gpu)' == 'XPU'">SeeThrough.Xpu.Windows</PackageId>
+    <PackageId Condition="'$(Gpu)' == 'CUDA'">SeeThrough.Cuda.Windows</PackageId>
+    <Version>1.2.0</Version>
     <Authors>213-errorhate; See-through contributors</Authors>
-    <Description>See-through source with Intel Arc XPU web workflow, PSD editor, Live2D and Spine integration. Extract tools/See-through-XPU.zip.</Description>
+    <Description>See-through source with $(Gpu) web workflow, PSD editor, Live2D and Spine integration. Extract tools/See-through-$(Gpu).zip.</Description>
     <RepositoryUrl>https://github.com/213-errorhate/see-through-xpu</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
@@ -15,7 +17,7 @@
     <NoBuild>true</NoBuild>
   </PropertyGroup>
   <ItemGroup>
-    <None Include="See-through-XPU.zip" Pack="true" PackagePath="tools/" />
+    <None Include="See-through-$(Gpu).zip" Pack="true" PackagePath="tools/" />
     <None Include="BUILD.md" Pack="true" PackagePath="/" />
   </ItemGroup>
 </Project>

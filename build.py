@@ -6,21 +6,24 @@ from zipfile import ZipFile, ZIP_DEFLATED
 from prepare import install, SOURCES
 
 files = [
-    "1-install.bat", "2-download-models.bat", "3-run.bat", "README.md",
+    "cuda.patch", "README.md",
     "prepare.py", "run_xpu.py", "psd_order.py", "spine_bind.py", "layer_editor.html",
     "eye_order.py", "eyes.patch", "intel-xpu.patch", "pipeline.patch", "ocs.patch",
 ]
 with tempfile.TemporaryDirectory() as tmp:
     install(SOURCES[0], Path(tmp), sys.argv[1])
-    output = Path("See-through-XPU.zip")
-    with ZipFile(output, "w", ZIP_DEFLATED) as bundle:
-        for path in sorted(Path(tmp).rglob("*")):
-            if path.is_file():
-                bundle.write(path, path.relative_to(tmp).as_posix())
-        for name in files:
-            bundle.write(name)
-        bundle.write("BUILD.md", "START-HERE.md")
-    with ZipFile(output) as bundle:
-        assert bundle.testzip() is None
-        assert b"--device" in bundle.read("see-through-main/inference/scripts/inference_psd.py")
-        assert b"eye_order" in bundle.read("see-through-main/common/utils/inference_utils.py")
+    for backend in ("CUDA", "XPU"):
+        suffix = "-cuda" if backend == "CUDA" else ""
+        scripts = [name + suffix + ".bat" for name in ("1-install", "2-download-models", "3-run")]
+        output = Path(f"See-through-{backend}.zip")
+        with ZipFile(output, "w", ZIP_DEFLATED) as bundle:
+            for path in sorted(Path(tmp).rglob("*")):
+                if path.is_file():
+                    bundle.write(path, path.relative_to(tmp).as_posix())
+            for name in files + scripts:
+                bundle.write(name)
+            bundle.write("BUILD.md", "START-HERE.md")
+        with ZipFile(output) as bundle:
+            assert bundle.testzip() is None
+            assert b"--device" in bundle.read("see-through-main/inference/scripts/inference_psd.py")
+            assert b"eye_order" in bundle.read("see-through-main/common/utils/inference_utils.py")

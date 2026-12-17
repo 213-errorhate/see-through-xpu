@@ -108,7 +108,7 @@
 -                        ("name", "psd", "model_dir", "moc3", "zip", "seconds", "files")})
 +                        ("name", "psd", "model_dir", "moc3", "skeleton", "zip", "seconds", "files")})
      except Exception as e:
-+        if XPU_ROOT and isinstance(e, run_xpu.XpuMemoryError):
++        if XPU_ROOT and isinstance(e, run_xpu.GpuMemoryError):
 +            _update(job_id, status="error", error=str(e))
 +            _append_log(job_id, str(e))
 +            return
@@ -123,10 +123,10 @@
 +                try:
 +                    run_xpu.model_paths()
 +                    if not run_xpu.python.is_file():
-+                        raise FileNotFoundError("缺少 XPU 运行环境")
++                        raise FileNotFoundError("缺少本地 GPU 运行环境")
 +                except Exception as e:
 +                    ok, detail = False, str(e)
-+                return self._json(200 if ok else 503, {"ok": ok, "detail": detail, "backend": "xpu"})
++                return self._json(200 if ok else 503, {"ok": ok, "detail": detail, "backend": run_xpu.device})
              sc = pipeline.seethrough_client
              cur = sc._backend(sc.DEFAULT_BACKEND)
              return self._json(200 if ok else 503, {
@@ -135,7 +135,7 @@
  
          if path == "/api/backends":
 +            if XPU_ROOT:
-+                return self._json(200, {"backends": [{"label":"Intel XPU", "ok":True, "reason":"本地模式"}]})
++                return self._json(200, {"backends": [{"label":run_xpu.label, "ok":True, "reason":"本地模式"}]})
              return self._json(200, {"backends": pipeline.seethrough_client.check_all_backends()})
  
          if path == "/api/jobs":
@@ -343,7 +343,7 @@
  <div class="wrap">
    <h1>Live2D 一站式流水线</h1>
    <div class="sub">单张插画 → 自动拆层 → 自动绑定 → 可用的 Live2D 模型（.moc3 / .cmo3）</div>
-+  <div id="local" hidden style="color:var(--ok);margin-bottom:16px">Intel Arc A750 · XPU 本地处理</div>
++  <div id="local" hidden style="color:var(--ok);margin-bottom:16px">本地处理</div>
    <div class="pipe">
      <b>see-through</b><span>图层拆分</span> <span>→</span>
      <b>分层 PSD</b> <span>→</span>
@@ -399,8 +399,8 @@
  
  fetch('/api/health').then(r=>r.json()).then(h=>{
    const w=$('#tokenwarn');
-+  if(h.backend==='xpu'){
-+    $('#local').hidden=false;
++  if(['xpu','cuda'].includes(h.backend)){
++    $('#local').textContent=(h.backend==='cuda'?'NVIDIA CUDA':'Intel XPU')+' · 本地处理'; $('#local').hidden=false;
 +    $('#stepRow').hidden=false;
 +    $('#reviewOption').hidden=false;
 +    $('#formatRow').hidden=false;
@@ -416,7 +416,7 @@
 +    res.oninput=()=>{
 +      const hint=$('#memory');
 +      hint.hidden=res.disabled||Number(res.value)<=768;
-+      hint.textContent=(Number(res.value)>1024?'A750 在 2048 px 下曾耗尽显存，建议选 768 或 1024 px。':'')+
++      hint.textContent=(Number(res.value)>1024?'较高分辨率可能耗尽显存，建议先选 768 或 1024 px。':'')+
 +        '深度估计最高使用 768 px。显存不足时会自动改用 768 px 拆层并重试一次。';
 +    };
 +    if(!h.ok){w.textContent=h.detail;w.classList.remove('hidden')}
@@ -586,7 +586,7 @@
 -    if not cur["token"]:
 -        print(f"   配置（免费）: export {cur['token_env']}=<token>   {cur['signup']}")
 +    if XPU_ROOT:
-+        print("Intel Arc XPU · 本地拆层")
++        print(run_xpu.label + " · 本地拆层")
 +    else:
 +        sc = pipeline.seethrough_client
 +        cur = sc._backend(sc.DEFAULT_BACKEND)
