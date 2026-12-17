@@ -1,6 +1,6 @@
-# See-through 1.2.0 · Windows 本地拆层与绑定
+# See-through 1.3.0 · Windows 本地拆层与绑定
 
-从插画生成分层 PSD，预览和调整图层，再选择 Live2D 或 Spine 3.8 自动绑定。也可以导入已有 PSD。Intel XPU 与 NVIDIA CUDA 共用网页和模型，Python 环境相互独立。
+从插画生成分层 PSD，或直接导入已有 PSD 绑定 Live2D 或 Spine 3.8 模型。导出 Spine 前可拖动关节调整骨骼位置。Intel XPU 与 NVIDIA CUDA 共用网页和模型，Python 环境相互独立。
 
 ## 选择显卡版本
 
@@ -15,11 +15,23 @@
 ## 安装与启动
 
 1. 安装 [Git for Windows](https://git-scm.com/download/win)、带 py 启动器的 [Python 3.12 x64](https://www.python.org/downloads/windows/) 及对应显卡驱动。
-2. 在 [主分支](https://github.com/213-errorhate/see-through-xpu) 选择 **Code → Download ZIP** 并完整解压，可获得两组脚本。也可下载上表对应的 1.2.0 软件包，用 7-Zip 解压包内 tools 目录中的 ZIP，内含已经应用补丁的 See-through 源码。请使用较短的新目录，旧版用户可复制模型文件夹，避免覆盖旧环境。
+2. 在 [主分支](https://github.com/213-errorhate/see-through-xpu) 选择 **Code → Download ZIP** 并完整解压，可获得两组脚本。也可下载上表对应的 1.3.0 软件包，用 7-Zip 解压包内 tools 目录中的 ZIP，内含已经应用补丁的 See-through 源码。请使用较短的新目录，旧版用户可复制模型文件夹，避免覆盖旧环境。
 3. 按表格双击对应的安装脚本。安装时联网获取固定版本的上游源码，应用并核对补丁，创建独立环境并下载 Live2D 预览资源。请先确认接受相关组件的使用条款。
-4. 双击表格中对应的模型下载脚本 下载约 13.5 GB 权重。已有模型可直接将完整的 [LayerDiff](https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d) 和 [Marigold](https://huggingface.co/24yearsold/seethroughv0.0.1_marigold) 分别放入 `.tools/models/layerdiff3d` 和 `.tools/models/marigold`，各目录下应有 `model_index.json`。仅导入已有 PSD 时可跳过。
+4. 双击表格中对应的模型下载脚本，下载约 13.5 GB 权重。已有模型可直接将完整的 [LayerDiff](https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d) 和 [Marigold](https://huggingface.co/24yearsold/seethroughv0.0.1_marigold) 分别放入 `.tools/models/layerdiff3d` 和 `.tools/models/marigold`，各目录下应有 `model_index.json`。仅导入已有 PSD 时可跳过。
 5. 需要 Live2D 绑定时，从 [PSD2Live Releases](https://github.com/tsunehimatoi/psd2live/releases) 获取 Windows 便携版（本机使用 3.15.0），将 `PSD2Live.exe`、`app` 和 `runtime` 一起放在 `.tools/portable/` 下。仅拆层或绑定 Spine 时可以跳过。网页可能提示缺少未安装的组件。
 6. 双击对应的启动脚本打开本地网页，检查页面顶部的显卡类型。等待任务完成后，在启动窗口按 Ctrl+C 停止服务。关闭浏览器不会停止服务。
+
+## 使用已有 PSD 直接绑定
+
+选择「PSD 直接绑定」或直接拖入分层 PSD。选择 Live2D 后点「直接绑定模型」，或选择 Spine 3.8 后点「布置骨骼」。不运行 AI 拆层，也不需要下载拆层权重。要先检查遮挡，可勾选「绑定前调整图层」。PSD / PSB 上传上限为 512 MB，ZIP 为 64 MB。Spine 需要名称唯一的独立像素层。
+
+## Spine 骨骼布置
+
+1. 直接导入 PSD 或确认图层顺序后，检查角色图上的关节。左右以角色自身为准。
+2. 拖动圆点，或从列表选择关节并输入 X、Y 坐标。选中关节后，按方向键移动 1 像素，按住 Shift 再按方向键移动 10 像素。可以缩放、撤销或恢复自动布置。
+3. 点击「确认骨骼并绑定」。程序按确认的位置划分肢体、计算网格权重并导出模型。如果自动布置已经合适，可以直接确认。
+
+刷新页面会丢失未确认的调整。当前支持移动已有骨骼，暂不支持新增或删除骨骼。
 
 ## 从插画到模型
 

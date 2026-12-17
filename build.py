@@ -27,3 +27,6 @@ with tempfile.TemporaryDirectory() as tmp:
             assert bundle.testzip() is None
             assert b"--device" in bundle.read("see-through-main/inference/scripts/inference_psd.py")
             assert b"eye_order" in bundle.read("see-through-main/common/utils/inference_utils.py")
+            assert b"spine_bind.adjusted" in bundle.read("pipeline.patch")
+            assert b"function openBones(" in bundle.read("layer_editor.html")
+            assert b"skeleton.Rig.from_dict" in bundle.read("spine_bind.py")

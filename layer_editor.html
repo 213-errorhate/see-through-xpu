@@ -114,3 +114,151 @@ async function openEditor(job){
   panel.scrollIntoView({block:'start'});
 }
 </script>
+<style>
+#bones h2{font-size:19px;margin:0}
+#bones p,#bones output{color:var(--dim);font-size:13px}
+#bones .work{display:grid;grid-template-columns:minmax(0,1fr) 210px;gap:18px}
+#boneView{overflow:auto;max-height:62vh;background:repeating-conic-gradient(#353c48 0 25%,#2c3340 0 50%) 0/22px 22px;border-radius:10px}
+#boneView svg{display:block;width:100%;height:auto;user-select:none}
+#boneView circle{cursor:grab;touch-action:none}
+#boneView circle:active{cursor:grabbing}
+#bones .row{gap:8px;margin-top:10px}
+#bones button{font-size:14px;padding:9px 13px}
+#boneNames{display:grid;grid-template-columns:1fr 1fr;gap:4px;max-height:38vh;overflow:auto;margin:10px 0}
+#boneNames button{background:#252d3b;font-weight:400;padding:7px 2px}
+#boneNames button[aria-pressed=true]{background:#ffd075;color:#151b24;font-weight:bold}
+#bones input[type=number]{width:76px}
+#boneInfo{color:#ffd075}
+#bones .end{justify-content:space-between}
+@media(max-width:670px){#bones .work{grid-template-columns:1fr}#boneNames{grid-template-columns:repeat(4,1fr);max-height:135px}}
+</style>
+<section class="card" id="bones" hidden>
+  <h2>Spine 骨骼布置</h2>
+  <p>拖动圆点对齐关节，或选择关节后用方向键微调。按住 Shift 每次移动 10 像素。左右以角色自身为准。</p>
+  <div class="work">
+    <div>
+      <div id="boneView"><svg id="boneMap" xmlns="http://www.w3.org/2000/svg" aria-label="角色骨骼预览"></svg></div>
+      <div class="row"><label for="boneZoom">缩放</label><input id="boneZoom" type="range" min="100" max="400" step="25" value="100"><output id="boneScale">100%</output></div>
+    </div>
+    <div>
+      <strong id="boneInfo"></strong>
+      <div class="row"><label>X <input id="boneX" type="number" min="0" step="any"></label><label>Y <input id="boneY" type="number" min="0" step="any"></label></div>
+      <div id="boneNames"></div>
+      <div class="row"><button class="ghost" id="undoBone">撤销</button><button class="ghost" id="resetBones">恢复自动布置</button></div>
+    </div>
+  </div>
+  <div class="row end"><output id="boneStatus" role="status"></output><button id="bindBones">确认骨骼并绑定</button></div>
+</section>
+<script>
+function openBones(job){
+  const panel=$('#bones'),svg=$('#boneMap'),list=$('#boneNames'),status=$('#boneStatus');
+  const {canvas:{width:w,height:h},bones}=job.layout;
+  const labels={root:'根骨骼',torso:'躯干',neck:'颈部',head:'头部',eyes:'眼睛',leftArm:'左肩',rightArm:'右肩',leftElbow:'左肘',rightElbow:'右肘',leftHand:'左手',rightHand:'右手',leftLeg:'左髋',rightLeg:'右髋',leftKnee:'左膝',rightKnee:'右膝',leftFoot:'左脚',rightFoot:'右脚',hairBack:'后发',tail:'尾巴',wings:'翅膀'};
+  const base='/api/jobs/'+job.id+'/';
+  const initial=Object.fromEntries(bones.map(b=>[b.name,[b.x,b.y]]));
+  let points={...initial},active=points.torso?'torso':bones[0].name,drag=null;
+  const history=[],nodes={},lines={},buttons={};
+  svg.replaceChildren();list.replaceChildren();
+  svg.setAttribute('viewBox','0 0 '+w+' '+h);
+  svg.setAttribute('width',w);svg.setAttribute('height',h);
+  const fit=Math.min(1,innerHeight*.56*w/h/Math.max(300,Math.min(innerWidth-86,540)));
+  svg.style.width=fit*100+'%';svg.style.margin='0 auto';$('#boneZoom').value=100;$('#boneScale').value='100%';
+  function add(tag,attrs){
+    const el=document.createElementNS(svg.namespaceURI,tag);
+    for(const [key,value] of Object.entries(attrs))el.setAttribute(key,value);
+    svg.append(el);return el;
+  }
+  const image=add('image',{href:base+'character',width:w,height:h,preserveAspectRatio:'none'});
+  image.onerror=()=>status.textContent='角色预览加载失败，请刷新页面';
+  for(const {name,parent} of bones){
+    if(points[parent])lines[name]=['#101828','#59e7e0'].map((stroke,i)=>add('line',{stroke,'stroke-width':i?2:5,'vector-effect':'non-scaling-stroke'}));
+  }
+  function remember(){history.push({...points});if(history.length>100)history.shift()}
+  function move(x,y){
+    points[active]=[x,y].map((v,i)=>Math.round(Math.max(0,Math.min(v,i?h:w))*100)/100);
+    draw();
+  }
+  function draw(){
+    const scale=w/(svg.getBoundingClientRect().width||w);
+    let count=0;
+    for(const {name,parent} of bones){
+      const [x,y]=points[name],chosen=name===active;
+      if(x!==initial[name][0]||y!==initial[name][1])count++;
+      for(const line of lines[name]||[]){
+        line.setAttribute('x1',points[parent][0]);line.setAttribute('y1',points[parent][1]);
+        line.setAttribute('x2',x);line.setAttribute('y2',y);
+      }
+      const node=nodes[name];
+      node.setAttribute('cx',x);node.setAttribute('cy',y);node.setAttribute('r',scale*(chosen?8:5.5));
+      node.setAttribute('fill',chosen?'#ffd075':'#5ff5e6');
+      buttons[name].setAttribute('aria-pressed',String(chosen));
+    }
+    $('#boneInfo').textContent=labels[active]||active;
+    if(document.activeElement!==$('#boneX'))$('#boneX').value=points[active][0];
+    if(document.activeElement!==$('#boneY'))$('#boneY').value=points[active][1];
+    $('#undoBone').disabled=!history.length;$('#resetBones').disabled=!count;
+    status.textContent='共 '+bones.length+' 个关节，已调整 '+count+' 个';
+  }
+  function select(name){
+    active=name;
+    if(nodes[name]!==svg.lastChild)svg.append(nodes[name]);
+    draw();
+  }
+  for(const {name} of bones){
+    const btn=buttons[name]=document.createElement('button');
+    btn.textContent=labels[name]||name;list.append(btn);
+    btn.onclick=()=>select(name);
+    const node=nodes[name]=add('circle',{stroke:'#0f1725','stroke-width':2,'vector-effect':'non-scaling-stroke'});
+    const title=document.createElementNS(svg.namespaceURI,'title');title.textContent=btn.textContent;node.append(title);
+    node.onpointerdown=e=>{
+      if(e.button!==0||drag)return;
+      e.preventDefault();select(name);btn.focus({preventScroll:true});
+      svg.setPointerCapture(e.pointerId);
+      drag={id:e.pointerId,x:e.clientX,y:e.clientY,start:points[name],moved:false};
+    };
+  }
+  svg.onpointermove=e=>{
+    if(!drag||e.pointerId!==drag.id)return;
+    const rect=svg.getBoundingClientRect();
+    if(!drag.moved){remember();drag.moved=true}
+    move(drag.start[0]+(e.clientX-drag.x)*w/rect.width,drag.start[1]+(e.clientY-drag.y)*h/rect.height);
+  };
+  svg.onlostpointercapture=svg.onpointercancel=svg.onpointerup=()=>drag=null;
+  list.onkeydown=e=>{
+    const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+    if(!delta||drag)return;
+    e.preventDefault();select(Object.keys(buttons).find(n=>buttons[n]===e.target)||active);
+    remember();move(...points[active].map((v,i)=>v+delta[i]*(e.shiftKey?10:1)));
+  };
+  for(const [i,id] of ['#boneX','#boneY'].entries()){
+    $(id).max=i?h:w;
+    let editing=false;
+    $(id).oninput=e=>{
+      const v=e.target.valueAsNumber;
+      if(!Number.isFinite(v))return;
+      if(!editing){remember();editing=true}
+      const p=[...points[active]];p[i]=Math.max(0,Math.min(v,i?h:w));
+      points[active]=p;draw();
+    };
+    $(id).onblur=()=>{editing=false;draw()};
+  }
+  $('#boneZoom').oninput=e=>{svg.style.width=fit*e.target.value+'%';$('#boneScale').value=e.target.value+'%';draw()};
+  $('#resetBones').onclick=()=>{remember();points={...initial};draw()};
+  $('#undoBone').onclick=()=>{if(history.length){points=history.pop();draw()}};
+  $('#bindBones').onclick=async()=>{
+    panel.inert=true;status.textContent='正在提交骨骼位置…';
+    try{
+      const r=await fetch(base+'bones',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(points)});
+      const data=await r.json();if(!r.ok)throw Error(data.error);
+      panel.hidden=true;$('#progcard').scrollIntoView({block:'start'});poll();
+    }catch(e){status.textContent=e.message}finally{panel.inert=false}
+  };
+  panel.hidden=false;
+  $('#boneView').scrollTo(0,0);
+  select(active);
+  if(svg.resizeObserver)svg.resizeObserver.disconnect();
+  svg.resizeObserver=new ResizeObserver(()=>{if(!panel.hidden)draw()});
+  svg.resizeObserver.observe(svg);
+  panel.scrollIntoView({block:'start'});
+}
+</script>

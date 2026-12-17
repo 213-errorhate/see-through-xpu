@@ -18,7 +18,7 @@ SOURCES = [
 def install(spec, base=ROOT, archive=None):
     repo, commit, name, patches = spec
     target = base / name
-    marker = ".gpu-1.2.0"
+    marker = ".gpu-1.3.0"
     if target.exists():
         if (target / marker).is_file():
             return
@@ -42,7 +42,7 @@ def install(spec, base=ROOT, archive=None):
             "intel-xpu": ("inference/scripts/inference_psd.py", b"--device"),
             "eyes": ("common/utils/inference_utils.py", b"from utils.eye_order"),
             "cuda": ("inference/scripts/inference_psd.py", b"LayerDiff peak CUDA"),
-            "pipeline": ("stack/serve.py", b"run_xpu.device"),
+            "pipeline": ("stack/serve.py", b"spine_bind.adjusted"),
             "ocs": ("ocs/config.py", b"SPINE_EXPORT_VERSION"),
         }
         for patch in patches:

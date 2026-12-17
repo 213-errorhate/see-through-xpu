@@ -4,9 +4,9 @@
     <Gpu Condition="'$(Gpu)' == ''">XPU</Gpu>
     <PackageId Condition="'$(Gpu)' == 'XPU'">SeeThrough.Xpu.Windows</PackageId>
     <PackageId Condition="'$(Gpu)' == 'CUDA'">SeeThrough.Cuda.Windows</PackageId>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <Authors>213-errorhate; See-through contributors</Authors>
-    <Description>See-through source with $(Gpu) web workflow, PSD editor, Live2D and Spine integration. Extract tools/See-through-$(Gpu).zip.</Description>
+    <Description>See-through source with $(Gpu) web workflow, direct PSD binding, Live2D export and interactive Spine joint placement. Extract tools/See-through-$(Gpu).zip.</Description>
     <RepositoryUrl>https://github.com/213-errorhate/see-through-xpu</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
